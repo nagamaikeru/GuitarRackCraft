@@ -1,0 +1,1390 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 565064c..624605d 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -24,7 +24,6 @@
+     <uses-feature android:name="android.software.leanback" android:required="false" />
+ 
+     <uses-permission android:name="android.permission.INTERNET" />
+-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+         android:maxSdkVersion="32" />
+     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+diff --git a/app/src/main/cpp/engine/AudioEngine.cpp b/app/src/main/cpp/engine/AudioEngine.cpp
+index 39277a2..3d0b606 100644
+--- a/app/src/main/cpp/engine/AudioEngine.cpp
++++ b/app/src/main/cpp/engine/AudioEngine.cpp
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "AudioEngine.h"
++#include "StereoPlayback.h"
+ #include "utils/WavIO.h"
+ #include "utils/ThreadUtils.h"
+ #include <oboe/OboeExtensions.h>
+@@ -61,10 +62,13 @@ bool AudioEngine::start(float sampleRate, int32_t inputDeviceId,
+         return true;
+     }
+ 
++    if (outputStream_ || inputStream_) stop();
++    // The bundled Windows VST3 guest is configured at 48 kHz.
++    sampleRate = 48000.0f;
+     sampleRate_ = sampleRate;
+     inputDeviceId_ = inputDeviceId;
+     outputDeviceId_ = outputDeviceId;
+-    requestedBufferFrames_ = bufferFrames;
++    requestedBufferFrames_ = bufferFrames > 0 && bufferFrames <= 512 ? 512 : 1024;
+ 
+     if (!createAudioStreams(sampleRate)) {
+         LOGE("Failed to create audio streams");
+@@ -78,35 +82,31 @@ bool AudioEngine::start(float sampleRate, int32_t inputDeviceId,
+     chain_.activate();
+ 
+     isRunning_ = true;
++    auto result = outputStream_->requestStart();
++    if (result != oboe::Result::OK) {
++        LOGE("Failed to start output stream: %s", oboe::convertToText(result));
++        stop();
++        return false;
++    }
+     LOGI("start() EXIT tid=%ld Audio engine started at %.0f Hz", getTid(), sampleRate_);
+     return true;
+ }
+ 
+ void AudioEngine::stop() {
+     LOGI("stop() entered tid=%ld isRunning_=%d", getTid(), isRunning_ ? 1 : 0);
+-    if (!isRunning_) {
+-        // Stream may have been closed by onErrorAfterClose (e.g. system closed stream when opening X11 UI).
+-        // We must still call closeStreams() so streams are torn down with the 250ms wait before the
+-        // destructor runs. Otherwise ~AudioEngine destroys outputStream_/inputStream_ while the
+-        // AudioTrack callback thread is still in getStream() -> pthread_mutex_lock on destroyed mutex (SIGABRT).
+-        LOGI("stop() isRunning_=0; calling closeStreams() anyway so streams tear down safely");
+-        closeStreams();
+-        return;
+-    }
+-    // Stop recording before tearing down the audio path
+-    if (recorder_.isRecording()) {
+-        recorder_.stopRecording();
+-    }
+-
+-    // Signal callback to exit immediately so it does not touch chain_ or stream
+-    // during teardown (avoids use-after-free / destroyed mutex in plugin chain or Oboe).
++    // Stop the callback before deactivating plugins or releasing buffers.
+     isRunning_ = false;
+-    LOGI("stop() isRunning_=false set, calling chain_.deactivate()");
+-
++    wavPause();
++    closeStreams();
++    if (recorder_.isRecording()) recorder_.stopRecording();
+     chain_.deactivate();
+-    LOGI("stop() chain_.deactivate() done, calling closeStreams()");
++    inputPeakLevel_.store(0.0f);
++    outputPeakLevel_.store(0.0f);
++    cpuLoad_.store(0.0f);
++    vstUnderruns_.store(0);
++    vstSampleCounter_ = 0;
++    inputPeakHold_ = outputPeakHold_ = 0.0f;
+ 
+-    closeStreams();
+     LOGI("stop() done");
+ }
+ 
+@@ -153,13 +153,8 @@ float AudioEngine::getOutputLevel() const {
+ }
+ 
+ float AudioEngine::getCpuLoad() const {
+-    /* Audio-thread load (cpuLoad_) measures chain.process() wall time vs
+-     * buffer duration. For LV2 plugins (in-process), that's the real
+-     * processing cost. For VST plugins (out-of-process via wine), it
+-     * measures only the shm push/pull — the wine subprocess does the
+-     * actual work on different threads in another address space. Reporting
+-     * the max of the two captures the bottleneck either way. */
+-    return std::max(cpuLoad_.load(), vstCpuLoad_.load());
++    // Host callback load only; guest CPU is intentionally not sampled on the RT thread.
++    return cpuLoad_.load();
+ }
+ 
+ int32_t AudioEngine::getXRunCount() const {
+@@ -202,20 +197,17 @@ bool AudioEngine::loadWav(const std::string& path) {
+     if (!guitarrackcraft::readWavFile(path, samples, fileRate, numChannels)) {
+         return false;
+     }
+-    // Convert to mono if stereo (samples are interleaved L,R,L,R,...)
+-    std::vector<float> mono;
+-    if (numChannels == 2) {
+-        size_t numFrames = samples.size() / 2;
+-        mono.resize(numFrames);
+-        for (size_t i = 0; i < numFrames; ++i) {
+-            mono[i] = (samples[i * 2] + samples[i * 2 + 1]) * 0.5f;
+-        }
+-    } else {
+-        mono = std::move(samples);
++    std::vector<float> stereo;
++    if (numChannels == 2 && fileRate == 48000 && !samples.empty() && samples.size() % 2 == 0) {
++        stereo = std::move(samples);
++    } else if (!makeStereoPlayback(samples, numChannels, fileRate, 48000, stereo)) {
++        LOGE("Unsupported or invalid WAV for stereo playback");
++        return false;
+     }
+-    wavBuffer_.clear();
+-    resampleToEngineRate(mono, fileRate, wavBuffer_);
+-    wavLengthFrames_ = wavBuffer_.size();
++    std::lock_guard<std::mutex> lock(wavMutex_);
++    if (!isRunning_) return false;
++    wavBuffer_.swap(stereo);
++    wavLengthFrames_ = wavBuffer_.size() / 2;
+     wavPositionFrames_.store(0);
+     wavPlaying_.store(false);
+     LOGI("WAV loaded: %zu frames at %.0f Hz (from %u Hz)", wavLengthFrames_, sampleRate_, fileRate);
+@@ -223,6 +215,7 @@ bool AudioEngine::loadWav(const std::string& path) {
+ }
+ 
+ void AudioEngine::unloadWav() {
++    std::lock_guard<std::mutex> lock(wavMutex_);
+     wavPlaying_.store(false);
+     wavBuffer_.clear();
+     wavLengthFrames_ = 0;
+@@ -230,16 +223,19 @@ void AudioEngine::unloadWav() {
+ }
+ 
+ void AudioEngine::wavPlay() {
++    std::lock_guard<std::mutex> lock(wavMutex_);
+     if (!wavBuffer_.empty()) {
+         wavPlaying_.store(true);
+     }
+ }
+ 
+ void AudioEngine::wavPause() {
++    std::lock_guard<std::mutex> lock(wavMutex_);
+     wavPlaying_.store(false);
+ }
+ 
+ void AudioEngine::wavSeekToFrame(size_t frame) {
++    std::lock_guard<std::mutex> lock(wavMutex_);
+     size_t end = wavLengthFrames_;
+     if (end > 0 && frame > end) {
+         frame = end;
+@@ -248,6 +244,7 @@ void AudioEngine::wavSeekToFrame(size_t frame) {
+ }
+ 
+ double AudioEngine::getWavDurationSec() const {
++    std::lock_guard<std::mutex> lock(wavMutex_);
+     if (sampleRate_ <= 0.0f || wavLengthFrames_ == 0) return 0.0;
+     return static_cast<double>(wavLengthFrames_) / sampleRate_;
+ }
+@@ -262,94 +259,34 @@ bool AudioEngine::isWavPlaying() const {
+ }
+ 
+ bool AudioEngine::isWavLoaded() const {
++    std::lock_guard<std::mutex> lock(wavMutex_);
+     return !wavBuffer_.empty();
+ }
+ 
+ 
+-void AudioEngine::resampleToEngineRate(const std::vector<float>& src,
+-                                       uint32_t srcRate,
+-                                       std::vector<float>& dst) {
+-    if (src.empty() || sampleRate_ <= 0.0f) {
+-        dst.clear();
+-        return;
+-    }
+-    if (static_cast<float>(srcRate) == sampleRate_) {
+-        dst = src;
+-        return;
+-    }
+-    double ratio = sampleRate_ / static_cast<double>(srcRate);
+-    size_t outFrames = static_cast<size_t>(std::round(src.size() * ratio));
+-    if (outFrames == 0) {
+-        dst.clear();
+-        return;
+-    }
+-    dst.resize(outFrames);
+-    for (size_t i = 0; i < outFrames; ++i) {
+-        double srcIdx = i / ratio;
+-        size_t j = static_cast<size_t>(srcIdx);
+-        float frac = static_cast<float>(srcIdx - j);
+-        if (j + 1 >= src.size()) {
+-            dst[i] = src[src.size() - 1];
+-        } else {
+-            dst[i] = src[j] * (1.0f - frac) + src[j + 1] * frac;
+-        }
+-    }
+-}
+-
+ oboe::DataCallbackResult AudioEngine::onAudioReady(
+     oboe::AudioStream* audioStream,
+     void* audioData,
+     int32_t numFrames) {
+-    // Debug: log callback thread still active (rate-limited) to correlate with closeStreams() tid
+-    {
+-        static std::atomic<int> enterCount{0};
+-        static auto lastEnterLog = std::chrono::steady_clock::now();
+-        int c = enterCount++;
+-        auto now = std::chrono::steady_clock::now();
+-        if (c < 3 || std::chrono::duration<double>(now - lastEnterLog).count() >= 5.0) {
+-            if (c >= 3) lastEnterLog = now;
+-            LOGI("onAudioReady ENTER tid=%ld (callback thread, count=%d)", getTid(), c);
+-        }
+-    }
+-    // Debug: log when callback bails due to shutdown (rate-limited)
+-    if (!isRunning_ || numFrames <= 0) {
+-        static std::atomic<int> bailCount{0};
+-        int c = bailCount++;
+-        if (c < 5 || (c % 50 == 0)) {
+-            LOGI("onAudioReady: bail tid=%ld !isRunning_=%d numFrames=%d (bail #%d)",
+-                 getTid(), isRunning_ ? 0 : 1, numFrames, c);
+-        }
+-        return oboe::DataCallbackResult::Continue;
+-    }
+-    // Only process when the output stream needs data (we do not set callback on input).
+-    if (audioStream != outputStream_.get()) {
++    if (numFrames <= 0) return oboe::DataCallbackResult::Continue;
++    // Output only: never activate or monitor the microphone in this build.
++    if (!isRunning_ || audioStream != outputStream_.get() ||
++        static_cast<size_t>(numFrames) > inputBuffer_.size()) {
++        std::fill_n(static_cast<float*>(audioData),
++                    static_cast<size_t>(numFrames) * audioStream->getChannelCount(), 0.0f);
+         return oboe::DataCallbackResult::Continue;
+     }
+-
+-    // Input source: WAV playback or microphone
+-    const bool useWav = wavPlaying_.load() && !wavBuffer_.empty();
+-    if (useWav) {
+-        size_t pos = wavPositionFrames_.load();
+-        size_t len = wavLengthFrames_;
+-        size_t toCopy = std::min(static_cast<size_t>(numFrames), len > pos ? len - pos : 0);
+-        if (toCopy > 0) {
+-            std::memcpy(inputBuffer_.data(), wavBuffer_.data() + pos, toCopy * sizeof(float));
+-            wavPositionFrames_.store(pos + toCopy);
+-        }
+-        if (toCopy < static_cast<size_t>(numFrames)) {
+-            std::memset(inputBuffer_.data() + toCopy, 0, (numFrames - toCopy) * sizeof(float));
+-            wavPlaying_.store(false);
+-        }
+-    } else {
+-        int32_t framesRead = 0;
+-        if (inputStream_) {
+-            auto result = inputStream_->read(inputBuffer_.data(), numFrames, 0);
+-            if (result == oboe::Result::OK) {
+-                framesRead = result.value();
+-            }
+-        }
+-        if (framesRead < numFrames) {
+-            std::memset(inputBuffer_.data() + framesRead, 0, (numFrames - framesRead) * sizeof(float));
++    std::fill_n(inputBuffer_.data(), numFrames, 0.0f);
++    std::fill_n(inputBufferRight_.data(), numFrames, 0.0f);
++    {
++        // Do not block the audio callback on a file load/seek/unload.
++        std::unique_lock<std::mutex> lock(wavMutex_, std::try_to_lock);
++        if (lock.owns_lock() && wavPlaying_.load() && !wavBuffer_.empty()) {
++            size_t pos = wavPositionFrames_.load();
++            size_t copied = copyStereoPlayback(wavBuffer_, pos,
++                inputBuffer_.data(), inputBufferRight_.data(), numFrames);
++            wavPositionFrames_.store(pos + copied);
++            if (pos + copied >= wavLengthFrames_) wavPlaying_.store(false);
+         }
+     }
+ 
+@@ -357,7 +294,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
+     float inputPeak = 0.0f;
+     bool inputClip = false;
+     for (int32_t i = 0; i < numFrames; ++i) {
+-        float s = std::fabs(inputBuffer_[i]);
++        float s = std::max(std::fabs(inputBuffer_[i]), std::fabs(inputBufferRight_[i]));
+         if (s > inputPeak) inputPeak = s;
+         if (s >= kClippingThreshold) inputClip = true;
+     }
+@@ -365,29 +302,9 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
+     inputPeakLevel_.store(inputPeakHold_);
+     if (inputClip) inputClipping_.store(true);
+ 
+-    // Rate-limited debug: input source and level (once per second)
+-    {
+-        static auto lastLog = std::chrono::steady_clock::now();
+-        auto now = std::chrono::steady_clock::now();
+-        if (std::chrono::duration<double>(now - lastLog).count() >= 1.0) {
+-            lastLog = now;
+-            LOGI("onAudioReady: source=%s numFrames=%d inputPeak=%.4f",
+-                 useWav ? "WAV" : "mic", numFrames, inputPeak);
+-        }
+-    }
+-
+-    // Ensure buffers are large enough
+-    if (inputBuffer_.size() < static_cast<size_t>(numFrames)) {
+-        inputBuffer_.resize(numFrames);
+-    }
+-    if (outputBufferLeft_.size() < static_cast<size_t>(numFrames)) {
+-        outputBufferLeft_.resize(numFrames);
+-        outputBufferRight_.resize(numFrames);
+-    }
+-
+-    // Set up input pointers (mono guitar input -> stereo)
++    // Distinct left and right buffers, including on bypass.
+     inputPtrs_[0] = inputBuffer_.data();
+-    inputPtrs_[1] = inputBuffer_.data();  // Duplicate mono to stereo
++    inputPtrs_[1] = inputBufferRight_.data();
+ 
+     // Set up output pointers (always process into our buffers for metering)
+     float* outputData = static_cast<float*>(audioData);
+@@ -396,7 +313,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
+     outputPtrs_[1] = outputBufferRight_.data();
+ 
+     // Skip chain processing when bypassed (during preset load) or WAV bypass active
+-    if (chainBypass_.load() || (useWav && wavBypassChain_.load())) {
++    if (chainBypass_.load() || wavBypassChain_.load()) {
+         for (int32_t ch = 0; ch < 2; ++ch) {
+             std::memcpy(outputPtrs_[ch], inputPtrs_[ch],
+                         numFrames * sizeof(float));
+@@ -411,73 +328,12 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
+         float load = static_cast<float>(processMs / bufferDurationMs);
+         if (load > 1.0f) load = 1.0f;
+ 
+-        /* Sample subprocess (wine VST) CPU + xruns every ~1s of audio
+-         * callbacks. The plain cpuLoad_ measurement above misses VST work
+-         * entirely because the wine subprocess runs in a different
+-         * address space — getCpuLoad() returns ~1% with a CPU-pinned
+-         * Helix Native loaded. Sampling rate is human-display rate, not
+-         * audio rate, so once per second is plenty. */
+-        constexpr uint32_t kSampleEveryNCallbacks = 100;
+-        if (++vstSampleCounter_ >= kSampleEveryNCallbacks) {
++        // Snapshot underruns under the chain lock; no /proc I/O or raw plugin
++        // pointers on the audio thread. Guest CPU is not included in this build.
++        if (++vstSampleCounter_ >= 100) {
+             vstSampleCounter_ = 0;
+-            struct timespec ts{};
+-            clock_gettime(CLOCK_MONOTONIC, &ts);
+-            uint64_t nowNs = (uint64_t)ts.tv_sec * 1'000'000'000ULL + ts.tv_nsec;
+-            uint64_t totalDeltaJiffies = 0;
+-            int32_t totalUnderruns = 0;
+-            const size_t n = chain_.getSize();
+-            for (size_t i = 0; i < n; ++i) {
+-                guitarrackcraft::IPlugin* p = chain_.getPlugin((int)i);
+-                if (!p) continue;
+-                totalUnderruns += p->getUnderrunCount();
+-                int pid = p->getSubprocessPid();
+-                if (pid <= 0) continue;
+-                /* /proc/<pid>/stat fields utime (14) + stime (15) are
+-                 * cumulative jiffies (typically 100Hz on Android) since
+-                 * subprocess start. Read both, sum, diff against last
+-                 * sample to derive jiffies-per-wall-second. */
+-                char path[64];
+-                std::snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+-                FILE* f = std::fopen(path, "r");
+-                if (!f) continue;
+-                char buf[512];
+-                size_t got = std::fread(buf, 1, sizeof(buf) - 1, f);
+-                std::fclose(f);
+-                if (got == 0) continue;
+-                buf[got] = 0;
+-                /* Skip past "comm" (in parens — name can contain spaces),
+-                 * then we're at field 3 (state). utime is field 14,
+-                 * stime is field 15. */
+-                char* p2 = std::strrchr(buf, ')');
+-                if (!p2) continue;
+-                unsigned long long fields[16] = {0};
+-                int read = std::sscanf(p2 + 1,
+-                    " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",
+-                    &fields[13], &fields[14]);
+-                if (read != 2) continue;
+-                uint64_t cur = fields[13] + fields[14];
+-                auto it = vstLastJiffies_.find(pid);
+-                if (it != vstLastJiffies_.end()) {
+-                    totalDeltaJiffies += cur - it->second;
+-                    it->second = cur;
+-                } else {
+-                    vstLastJiffies_[pid] = cur;
+-                }
+-            }
+-            if (vstLastSampleNs_ > 0 && nowNs > vstLastSampleNs_) {
+-                uint64_t elapsedNs = nowNs - vstLastSampleNs_;
+-                /* sysconf(_SC_CLK_TCK) is the jiffies-per-second on this
+-                 * system; on Android it's 100. Compute fraction of one
+-                 * CPU's wall time the subprocesses used in aggregate. */
+-                long clk = sysconf(_SC_CLK_TCK);
+-                if (clk <= 0) clk = 100;
+-                double secs = (double)elapsedNs / 1.0e9;
+-                double frac = ((double)totalDeltaJiffies / (double)clk) / secs;
+-                if (frac > 1.0) frac = 1.0;
+-                vstCpuLoad_.store((float)frac);
+-            }
+-            vstLastSampleNs_ = nowNs;
+-            vstUnderruns_.store(totalUnderruns);
++            int32_t total = 0;
++            if (chain_.tryGetUnderruns(total)) vstUnderruns_.store(total);
+         }
+         cpuLoad_.store(load);
+     }
+@@ -502,16 +358,6 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
+                             numFrames);
+     }
+ 
+-    // Rate-limited debug: output level (once per second)
+-    {
+-        static auto lastLogOut = std::chrono::steady_clock::now();
+-        auto now = std::chrono::steady_clock::now();
+-        if (std::chrono::duration<double>(now - lastLogOut).count() >= 1.0) {
+-            lastLogOut = now;
+-            LOGI("onAudioReady: outputPeak=%.4f", outputPeak);
+-        }
+-    }
+-
+     // Copy to output (stereo: deinterleave; mono: mix)
+     if (numChannels == 2) {
+         for (int32_t i = 0; i < numFrames; ++i) {
+@@ -547,66 +393,25 @@ void AudioEngine::onErrorAfterClose(oboe::AudioStream* oboeStream, oboe::Result
+ }
+ 
+ bool AudioEngine::createAudioStreams(float sampleRate) {
+-    // Enable MMAP data path for lowest latency (must be set before opening streams).
+-    // Without this, AAudio uses the legacy non-MMAP path and cannot grant exclusive mode.
+-    oboe::OboeExtensions::setMMapEnabled(true);
++    // Prioritize a shared media output route over exclusive low-latency guitar monitoring.
++    oboe::OboeExtensions::setMMapEnabled(false);
+     LOGI("MMAP supported=%d enabled=%d", oboe::OboeExtensions::isMMapSupported(),
+          oboe::OboeExtensions::isMMapEnabled());
+ 
+-    // --- Input stream (mono, for guitar) ---
+-    // Force AAudio API — OpenSL ES cannot do exclusive or MMAP.
+-    // Oboe's QuirksManager may silently choose OpenSL ES otherwise.
+-    // Use a dedicated builder to avoid leaking input-only settings to output.
+-    // Do NOT set a callback on input — only the output stream drives the callback.
+-    // We read from the input inside the output stream's onAudioReady.
+-    oboe::AudioStreamBuilder inputBuilder;
+-    inputBuilder.setDirection(oboe::Direction::Input)
+-           ->setAudioApi(oboe::AudioApi::AAudio)
+-           ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+-           ->setSharingMode(oboe::SharingMode::Exclusive)
+-           ->setFormat(oboe::AudioFormat::Float)
+-           ->setChannelCount(1)
+-           ->setSampleRate(static_cast<int32_t>(sampleRate))
+-           ->setInputPreset(oboe::InputPreset::VoiceRecognition);
+-
+-    if (inputDeviceId_ != 0) {
+-        inputBuilder.setDeviceId(inputDeviceId_);
+-        LOGI("Input device ID set to %d", inputDeviceId_);
+-    }
+-
+-    oboe::AudioStream* inputStreamPtr = nullptr;
+-    oboe::Result result = inputBuilder.openStream(&inputStreamPtr);
+-    if (result != oboe::Result::OK) {
+-        // AAudio failed — retry without forcing API (let Oboe pick)
+-        LOGE("AAudio input open failed (%s), retrying with default API", oboe::convertToText(result));
+-        inputBuilder.setAudioApi(oboe::AudioApi::Unspecified);
+-        result = inputBuilder.openStream(&inputStreamPtr);
+-        if (result != oboe::Result::OK) {
+-            LOGE("Failed to open input stream: %s", oboe::convertToText(result));
+-            return false;
+-        }
+-    }
+-    inputStream_.reset(inputStreamPtr);
+-
+-    LOGI("Input stream opened: api=%d sharing=%d perf=%d mmap=%d",
+-         static_cast<int>(inputStream_->getAudioApi()),
+-         static_cast<int>(inputStream_->getSharingMode()),
+-         static_cast<int>(inputStream_->getPerformanceMode()),
+-         oboe::OboeExtensions::isMMapUsed(inputStream_.get()));
+-
+-    // Use actual sample rate from stream
+-    sampleRate_ = static_cast<float>(inputStream_->getSampleRate());
++    // Music-only variant: no input stream, use the fixed 48 kHz VST rate.
++    sampleRate_ = sampleRate;
++    oboe::Result result;
+ 
+     // --- Output stream (stereo) ---
+     oboe::AudioStreamBuilder outputBuilder;
+     outputBuilder.setDirection(oboe::Direction::Output)
+            ->setAudioApi(oboe::AudioApi::AAudio)
+-           ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+-           ->setSharingMode(oboe::SharingMode::Exclusive)
++           ->setPerformanceMode(oboe::PerformanceMode::None)
++           ->setSharingMode(oboe::SharingMode::Shared)
+            ->setFormat(oboe::AudioFormat::Float)
+            ->setChannelCount(2)
+            ->setSampleRate(static_cast<int32_t>(sampleRate_))
+-           ->setUsage(oboe::Usage::Game)
++           ->setUsage(oboe::Usage::Media)
+            ->setCallback(this);
+ 
+     if (outputDeviceId_ != 0) {
+@@ -614,94 +419,35 @@ bool AudioEngine::createAudioStreams(float sampleRate) {
+         LOGI("Output device ID set to %d", outputDeviceId_);
+     }
+ 
++    callbackFrameCount_ = static_cast<uint32_t>(requestedBufferFrames_);
++    outputBuilder.setFramesPerCallback(requestedBufferFrames_);
+     oboe::AudioStream* outputStreamPtr = nullptr;
+     result = outputBuilder.openStream(&outputStreamPtr);
+     if (result != oboe::Result::OK) {
+-        // AAudio failed — retry without forcing API
+         LOGE("AAudio output open failed (%s), retrying with default API", oboe::convertToText(result));
+         outputBuilder.setAudioApi(oboe::AudioApi::Unspecified);
+         result = outputBuilder.openStream(&outputStreamPtr);
+         if (result != oboe::Result::OK) {
+             LOGE("Failed to open output stream: %s", oboe::convertToText(result));
+-            closeStreams();
+             return false;
+         }
+     }
+ 
+-    LOGI("Output stream opened: api=%d sharing=%d perf=%d mmap=%d",
+-         static_cast<int>(outputStreamPtr->getAudioApi()),
+-         static_cast<int>(outputStreamPtr->getSharingMode()),
+-         static_cast<int>(outputStreamPtr->getPerformanceMode()),
+-         oboe::OboeExtensions::isMMapUsed(outputStreamPtr));
+-
+-    // Determine callback block size.
+-    // If the user requested a specific buffer size, use it directly.
+-    // Otherwise, ensure power-of-2 for convolver plugin compatibility.
+-    {
+-        if (requestedBufferFrames_ > 0) {
+-            callbackFrameCount_ = static_cast<uint32_t>(requestedBufferFrames_);
+-            LOGI("Using user-requested buffer frames: %u", callbackFrameCount_);
+-            outputStreamPtr->close();
+-            delete outputStreamPtr;
+-            outputStreamPtr = nullptr;
+-
+-            outputBuilder.setFramesPerCallback(requestedBufferFrames_);
+-            result = outputBuilder.openStream(&outputStreamPtr);
+-            if (result != oboe::Result::OK) {
+-                LOGE("Failed to reopen output stream with requested buffer: %s",
+-                     oboe::convertToText(result));
+-                closeStreams();
+-                return false;
+-            }
+-        } else {
+-            int32_t framesPerBurst = outputStreamPtr->getFramesPerBurst();
+-            uint32_t po2 = 1;
+-            while (po2 < static_cast<uint32_t>(framesPerBurst)) po2 <<= 1;
+-            callbackFrameCount_ = po2;
+-
+-            bool isPo2 = (framesPerBurst > 0) &&
+-                          ((framesPerBurst & (framesPerBurst - 1)) == 0);
+-            if (!isPo2) {
+-                LOGI("framesPerBurst=%d not power-of-2, reopening with framesPerCallback=%u",
+-                     framesPerBurst, po2);
+-                outputStreamPtr->close();
+-                delete outputStreamPtr;
+-                outputStreamPtr = nullptr;
+-
+-                outputBuilder.setFramesPerCallback(static_cast<int32_t>(po2));
+-                result = outputBuilder.openStream(&outputStreamPtr);
+-                if (result != oboe::Result::OK) {
+-                    LOGE("Failed to reopen output stream with po2 callback: %s",
+-                         oboe::convertToText(result));
+-                    closeStreams();
+-                    return false;
+-                }
+-            } else {
+-                LOGI("framesPerBurst=%d already power-of-2", framesPerBurst);
+-            }
+-        }
+-    }
+-
+     outputStream_.reset(outputStreamPtr);
+ 
+-    // Start streams
+-    result = inputStream_->requestStart();
+-    if (result != oboe::Result::OK) {
+-        LOGE("Failed to start input stream: %s", oboe::convertToText(result));
++    // Configure buffers before the callback starts.
++    if (outputStream_->getSampleRate() != 48000 || outputStream_->getChannelCount() != 2 ||
++        outputStream_->getFormat() != oboe::AudioFormat::Float) {
++        LOGE("Expected 48 kHz stereo float output");
+         closeStreams();
+         return false;
+     }
+-
+-    result = outputStream_->requestStart();
+-    if (result != oboe::Result::OK) {
+-        LOGE("Failed to start output stream: %s", oboe::convertToText(result));
+-        closeStreams();
+-        return false;
+-    }
+-
+-    // Allocate buffers
+-    int32_t bufferSize = outputStream_->getBufferSizeInFrames();
++    // Allow extra output buffering for Wine/FEX. The guest still processes 512-frame blocks.
++    outputStream_->setBufferSizeInFrames(static_cast<int32_t>(callbackFrameCount_ * 2));
++    int32_t bufferSize = std::max({outputStream_->getBufferCapacityInFrames(),
++                                   static_cast<int32_t>(callbackFrameCount_), 8192});
+     inputBuffer_.resize(bufferSize);
++    inputBufferRight_.resize(bufferSize);
+     outputBufferLeft_.resize(bufferSize);
+     outputBufferRight_.resize(bufferSize);
+ 
+diff --git a/app/src/main/cpp/engine/AudioEngine.h b/app/src/main/cpp/engine/AudioEngine.h
+index 9901566..5679cdb 100644
+--- a/app/src/main/cpp/engine/AudioEngine.h
++++ b/app/src/main/cpp/engine/AudioEngine.h
+@@ -23,6 +23,7 @@
+ #include <oboe/Oboe.h>
+ #include <atomic>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -146,7 +147,7 @@ public:
+ 
+     /**
+      * Load a WAV file for playback. Engine must be running (sample rate known).
+-     * Converts to mono and resamples to engine rate.
++     * Preserves stereo (duplicates mono) and resamples to engine rate.
+      * @return true on success
+      */
+     bool loadWav(const std::string& path);
+@@ -188,6 +189,7 @@ private:
+ 
+     // Audio buffers for processing
+     std::vector<float> inputBuffer_;
++    std::vector<float> inputBufferRight_;
+     std::vector<float> outputBufferLeft_;
+     std::vector<float> outputBufferRight_;
+     
+@@ -204,41 +206,26 @@ private:
+     float inputPeakHold_{0.0f};
+     float outputPeakHold_{0.0f};
+ 
+-    // Aggregated subprocess (wine VST) load + xruns. Sampled periodically
+-    // from the audio callback (every ~1s) so the UI's getCpuLoad / xrun
+-    // metrics include VSTs that run out-of-process. Without this, a Helix
+-    // Native that's saturating the wine subprocess shows 1% CPU and 0
+-    // xruns because the audio thread itself is idle — the wine subprocess
+-    // is the bottleneck and it isn't measured here.
+-    std::atomic<float>   vstCpuLoad_{0.0f};
++    // VST underruns snapshot. Guest CPU sampling removed from RT callback.
+     std::atomic<int32_t> vstUnderruns_{0};
+-    /** Per-plugin last-sampled jiffies counter, keyed by subprocess pid.
+-     *  Lives in audio-callback context — only touched at periodic-sample
+-     *  cadence (not every callback). */
+-    std::unordered_map<int, uint64_t> vstLastJiffies_;
+-    /** Wall-time when vstLastJiffies_ was last updated (clock_gettime ns). */
+-    uint64_t vstLastSampleNs_{0};
+-    /** Audio-callback counter so we sample subprocesses every N callbacks
+-     *  (~1Hz) rather than every block — reading /proc is cheap but not
+-     *  free, and the value is for human-facing UI. */
+     uint32_t vstSampleCounter_{0};
+ 
+     static constexpr float kClippingThreshold = 0.99f;
+     static constexpr float kPeakDecay = 0.95f;
+ 
+     // WAV playback state (read in callback; written from load/seek/play/pause)
+-    std::vector<float> wavBuffer_;
++    mutable std::mutex wavMutex_;
++    std::vector<float> wavBuffer_; // interleaved stereo
+     std::atomic<size_t> wavPositionFrames_{0};
+     std::atomic<bool> wavPlaying_{false};
+-    std::atomic<bool> wavBypassChain_{true};  // true = WAV plays raw (backing track), false = through effects
++    std::atomic<bool> wavBypassChain_{false};  // true = WAV plays raw (backing track), false = through effects
+     size_t wavLengthFrames_{0};
+ 
+     AudioRecorder recorder_;
+ 
+     bool createAudioStreams(float sampleRate);
+     void closeStreams();
+-    void resampleToEngineRate(const std::vector<float>& src, uint32_t srcRate,
+-                              std::vector<float>& dst);
++
+ };
+ 
+ } // namespace guitarrackcraft
+diff --git a/app/src/main/cpp/engine/StereoPlayback.h b/app/src/main/cpp/engine/StereoPlayback.h
+new file mode 100644
+index 0000000..7df88fa
+--- /dev/null
++++ b/app/src/main/cpp/engine/StereoPlayback.h
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace guitarrackcraft {
++// Interpolate per frame and per channel; never interpolate across L/R.
++inline bool makeStereoPlayback(const std::vector<float>& src, uint32_t channels,
++                               uint32_t srcRate, uint32_t dstRate,
++                               std::vector<float>& dst) {
++    if ((channels != 1 && channels != 2) || !srcRate || !dstRate ||
++        src.empty() || src.size() % channels != 0) return false;
++    const size_t frames = src.size() / channels;
++    const double count = static_cast<double>(frames) * dstRate / srcRate;
++    // Bound memory use after resampling (100 million stereo samples).
++    if (count < 0.5 || count > 50000000.0) return false;
++    const size_t outFrames = static_cast<size_t>(std::llround(count));
++    if (srcRate == dstRate && channels == 2) { dst = src; return true; }
++    dst.resize(outFrames * 2);
++    for (size_t i = 0; i < outFrames; ++i) {
++        const double pos = static_cast<double>(i) * srcRate / dstRate;
++        const size_t a = std::min(static_cast<size_t>(pos), frames - 1);
++        const size_t b = std::min(a + 1, frames - 1);
++        const float t = static_cast<float>(pos - static_cast<double>(a));
++        for (size_t ch = 0; ch < 2; ++ch) {
++            const size_t c = channels == 1 ? 0 : ch;
++            dst[2*i+ch] = src[a*channels+c]*(1.0f-t) + src[b*channels+c]*t;
++        }
++    }
++    return true;
++}
++inline size_t copyStereoPlayback(const std::vector<float>& src, size_t pos,
++                                 float* left, float* right, size_t frames) {
++    const size_t len = src.size() / 2;
++    const size_t n = std::min(frames, len > pos ? len - pos : 0);
++    for (size_t i = 0; i < n; ++i) {
++        left[i] = src[2*(pos+i)]; right[i] = src[2*(pos+i)+1];
++    }
++    std::fill(left+n, left+frames, 0.0f);
++    std::fill(right+n, right+frames, 0.0f);
++    return n;
++}
++}
+diff --git a/app/src/main/cpp/plugin/PluginChain.cpp b/app/src/main/cpp/plugin/PluginChain.cpp
+index 4f8a4bf..298e98a 100644
+--- a/app/src/main/cpp/plugin/PluginChain.cpp
++++ b/app/src/main/cpp/plugin/PluginChain.cpp
+@@ -283,6 +283,14 @@ void PluginChain::deactivate() {
+     LOGI("deactivate() done tid=%ld", getTid());
+ }
+ 
++bool PluginChain::tryGetUnderruns(int32_t& result) const {
++    std::shared_lock lock(chainMutex_, std::try_to_lock);
++    if (!lock.owns_lock()) return false;
++    result = 0;
++    for (const auto& plugin : plugins_) result += plugin->getUnderrunCount();
++    return true;
++}
++
+ size_t PluginChain::getSize() const {
+     std::shared_lock lock(chainMutex_);
+     return plugins_.size();
+diff --git a/app/src/main/cpp/plugin/PluginChain.h b/app/src/main/cpp/plugin/PluginChain.h
+index a5e5cdc..81b62c8 100644
+--- a/app/src/main/cpp/plugin/PluginChain.h
++++ b/app/src/main/cpp/plugin/PluginChain.h
+@@ -47,6 +47,7 @@ public:
+     void deactivate();
+ 
+     size_t getSize() const;
++    bool tryGetUnderruns(int32_t& result) const;
+     IPlugin* getPlugin(int index);
+ 
+     void setParameter(int pluginIndex, uint32_t portIndex, float value);
+diff --git a/app/src/main/cpp/utils/WavIO.cpp b/app/src/main/cpp/utils/WavIO.cpp
+index 3a1b85b..5cf9689 100644
+--- a/app/src/main/cpp/utils/WavIO.cpp
++++ b/app/src/main/cpp/utils/WavIO.cpp
+@@ -21,6 +21,7 @@
+ #include <android/log.h>
+ #include <algorithm>
+ #include <cstring>
++#include <cmath>
+ #include <fstream>
+ 
+ #define LOG_TAG "WavIO"
+@@ -32,76 +33,94 @@ bool readWavFile(const std::string& path,
+                  std::vector<float>& samples,
+                  uint32_t& sampleRate,
+                  uint32_t& numChannels) {
+-    std::ifstream file(path, std::ios::binary);
+-    if (!file.is_open()) {
+-        LOGE("Cannot open file: %s", path.c_str());
+-        return false;
+-    }
+-
+-    WavHeader header;
+-    file.read(reinterpret_cast<char*>(&header), sizeof(WavHeader));
+-
+-    if (std::memcmp(header.riff, "RIFF", 4) != 0 ||
+-        std::memcmp(header.wave, "WAVE", 4) != 0 ||
+-        std::memcmp(header.fmt, "fmt ", 4) != 0 ||
+-        header.audioFormat != 1) {
+-        LOGE("Invalid WAV file format");
+-        return false;
+-    }
+-
+-    sampleRate = header.sampleRate;
+-    numChannels = header.numChannels;
+-    uint16_t bitsPerSample = header.bitsPerSample;
+-
+-    if (header.fmtSize > 16) {
+-        file.seekg(header.fmtSize - 16, std::ios::cur);
+-    }
+-
++    std::ifstream file(path, std::ios::binary | std::ios::ate);
++    if (!file) return false;
++    const auto size = file.tellg();
++    if (size < std::streamoff(12)) return false;
++    const uint64_t fileSize = static_cast<uint64_t>(size);
++    file.seekg(0);
++    auto u16 = [](const uint8_t* p) -> uint16_t {
++        return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
++    };
++    auto u32 = [](const uint8_t* p) -> uint32_t {
++        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
++               (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
++    };
++    uint8_t riff[12];
++    if (!file.read(reinterpret_cast<char*>(riff), 12) ||
++        std::memcmp(riff, "RIFF", 4) || std::memcmp(riff+8, "WAVE", 4)) return false;
++    const uint64_t end = 8ULL + u32(riff+4);
++    if (end > fileSize || end < 12) return false;
++    uint16_t fmt = 0, channels = 0, bits = 0, align = 0;
++    uint32_t rate = 0;
++    uint64_t dataOffset = 0;
+     uint32_t dataSize = 0;
+-    if (std::memcmp(header.data, "data", 4) == 0) {
+-        dataSize = header.dataSize;
+-    } else {
+-        char chunkId[4];
+-        uint32_t chunkSize = 0;
+-        while (file.read(chunkId, 4)) {
+-            file.read(reinterpret_cast<char*>(&chunkSize), 4);
+-            if (std::memcmp(chunkId, "data", 4) == 0) {
+-                dataSize = chunkSize;
+-                break;
++    bool haveFmt = false;
++    for (uint64_t offset = 12; offset + 8 <= end;) {
++        uint8_t h[8];
++        file.seekg(static_cast<std::streamoff>(offset));
++        if (!file.read(reinterpret_cast<char*>(h), 8)) return false;
++        const uint32_t len = u32(h+4);
++        const uint64_t body = offset + 8;
++        const uint64_t next = body + len + (len & 1U);
++        if (next > end) return false;
++        if (!std::memcmp(h,"fmt ",4) && !haveFmt) {
++            uint8_t f[40]{};
++            if (len < 16 || !file.read(reinterpret_cast<char*>(f), std::min<uint32_t>(len,40))) return false;
++            fmt = u16(f); channels = u16(f+2); rate = u32(f+4);
++            align = u16(f+12); bits = u16(f+14);
++            if (fmt == 0xfffe) {
++                const uint8_t guidTail[12] = {0,0,0x10,0,0x80,0,0,0xaa,0,0x38,0x9b,0x71};
++                if (len < 40 || u16(f+16) < 22 || 18U + u16(f+16) > len ||
++                    !u16(f+18) || u16(f+18) > bits || std::memcmp(f+28,guidTail,12)) return false;
++                const uint32_t sub = u32(f+24);
++                if (sub != 1 && sub != 3) return false;
++                fmt = static_cast<uint16_t>(sub);
++                const uint32_t mask = u32(f+20);
++                if (channels == 2 && mask != 0 && mask != 3) return false;
+             }
+-            file.seekg(chunkSize, std::ios::cur);
++            haveFmt = true;
++        } else if (!std::memcmp(h,"data",4) && !dataOffset) {
++            dataOffset = body; dataSize = len;
+         }
++        offset = next;
++        if (haveFmt && dataOffset) break;
+     }
+-
+-    size_t numSamples = dataSize / (bitsPerSample / 8);
+-    if (numSamples == 0) {
+-        LOGE("WAV file has no data");
+-        return false;
+-    }
+-    if (numSamples > kMaxWavSamples) {
+-        LOGE("WAV file too large: %zu samples", numSamples);
+-        return false;
+-    }
+-
+-    samples.resize(numSamples);
+-
+-    if (bitsPerSample == 16) {
+-        std::vector<int16_t> intSamples(numSamples);
+-        file.read(reinterpret_cast<char*>(intSamples.data()), dataSize);
+-        for (size_t i = 0; i < numSamples; ++i) {
+-            samples[i] = intSamples[i] / kInt16MaxF;
+-        }
+-    } else if (bitsPerSample == 32) {
+-        std::vector<int32_t> intSamples(numSamples);
+-        file.read(reinterpret_cast<char*>(intSamples.data()), dataSize);
+-        for (size_t i = 0; i < numSamples; ++i) {
+-            samples[i] = intSamples[i] / kInt32MaxF;
++    if (!haveFmt || !dataOffset || !rate || rate > 768000 || (channels != 1 && channels != 2) ||
++        !((fmt == 1 && (bits == 16 || bits == 24 || bits == 32)) || (fmt == 3 && bits == 32)) ||
++        align != channels * (bits / 8) || !dataSize || dataSize % align) return false;
++    const size_t bytesPerSample = bits / 8;
++    const size_t count = dataSize / bytesPerSample;
++    if (count > kMaxWavSamples) return false;
++    file.seekg(static_cast<std::streamoff>(dataOffset));
++    std::vector<float> decoded(count);
++    // Decode in bounded chunks rather than allocating another full-size raw buffer.
++    std::vector<uint8_t> raw(4096 * bytesPerSample);
++    for (size_t base = 0; base < count;) {
++        const size_t n = std::min<size_t>(4096, count - base);
++        if (!file.read(reinterpret_cast<char*>(raw.data()), n * bytesPerSample)) return false;
++        for (size_t i=0; i<n; ++i) {
++            const uint8_t* p = raw.data()+i*bytesPerSample;
++            if (fmt == 3) {
++                const uint32_t v = u32(p);
++                float x;
++                std::memcpy(&x, &v, sizeof(x));
++                if (!std::isfinite(x)) return false;
++                decoded[base+i] = x;
++            } else {
++                uint32_t v = bits == 16 ? u16(p) : bits == 24 ?
++                    (uint32_t(p[0]) | (uint32_t(p[1])<<8) | (uint32_t(p[2])<<16)) : u32(p);
++                const int64_t full = int64_t(1) << bits;
++                const int64_t sign = full / 2;
++                const int64_t signedValue = v >= sign ? int64_t(v) - full : int64_t(v);
++                decoded[base+i] = static_cast<float>(double(signedValue)/double(sign));
++            }
+         }
+-    } else {
+-        LOGE("Unsupported bit depth: %u", bitsPerSample);
+-        return false;
++        base += n;
+     }
+-
++    samples.swap(decoded);
++    sampleRate = rate;
++    numChannels = channels;
+     return true;
+ }
+ 
+diff --git a/app/src/main/java/com/varcain/guitarrackcraft/MainActivity.kt b/app/src/main/java/com/varcain/guitarrackcraft/MainActivity.kt
+index cec236d..a932d3e 100644
+--- a/app/src/main/java/com/varcain/guitarrackcraft/MainActivity.kt
++++ b/app/src/main/java/com/varcain/guitarrackcraft/MainActivity.kt
+@@ -19,14 +19,11 @@
+ 
+ package com.varcain.guitarrackcraft
+ 
+-import android.Manifest
+-import android.content.pm.PackageManager
+ import android.os.Bundle
+ import android.view.WindowManager
+ import androidx.activity.ComponentActivity
+ import androidx.activity.compose.setContent
+ import androidx.activity.enableEdgeToEdge
+-import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.compose.foundation.layout.fillMaxSize
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.Surface
+@@ -35,7 +32,6 @@ import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Modifier
+-import androidx.core.content.ContextCompat
+ import androidx.core.view.WindowCompat
+ import androidx.core.view.WindowInsetsCompat
+ import androidx.core.view.WindowInsetsControllerCompat
+@@ -89,12 +85,6 @@ class MainActivity : ComponentActivity() {
+         }
+     }
+ 
+-    private val requestPermissionLauncher = registerForActivityResult(
+-        ActivityResultContracts.RequestPermission()
+-    ) { granted ->
+-        android.util.Log.d("MainActivity", "RECORD_AUDIO permission result: granted=$granted")
+-    }
+-
+     override fun onCreate(savedInstanceState: Bundle?) {
+         enableEdgeToEdge()
+         super.onCreate(savedInstanceState)
+@@ -246,10 +236,7 @@ class MainActivity : ComponentActivity() {
+ 
+     override fun onResume() {
+         super.onResume()
+-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+-            android.util.Log.d("MainActivity", "RECORD_AUDIO not granted, requesting...")
+-            requestPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+-        }
++        // Music-only build: no microphone permission request.
+     }
+ 
+     override fun onPause() {
+diff --git a/app/src/main/java/com/varcain/guitarrackcraft/engine/AudioSettingsManager.kt b/app/src/main/java/com/varcain/guitarrackcraft/engine/AudioSettingsManager.kt
+index 7ab18df..d11d756 100644
+--- a/app/src/main/java/com/varcain/guitarrackcraft/engine/AudioSettingsManager.kt
++++ b/app/src/main/java/com/varcain/guitarrackcraft/engine/AudioSettingsManager.kt
+@@ -36,12 +36,7 @@ object AudioSettingsManager {
+     private const val KEY_BUFFER_SIZE = "bufferSize"
+ 
+     val BUFFER_SIZE_OPTIONS = listOf(
+-        0 to "Auto",
+-        16 to "16",
+-        32 to "32",
+-        64 to "64",
+-        128 to "128",
+-        256 to "256",
++        0 to "Auto (1024)",
+         512 to "512",
+         1024 to "1024"
+     )
+diff --git a/app/src/main/java/com/varcain/guitarrackcraft/ui/rack/RackViewModel.kt b/app/src/main/java/com/varcain/guitarrackcraft/ui/rack/RackViewModel.kt
+index b87e6db..c1893fc 100644
+--- a/app/src/main/java/com/varcain/guitarrackcraft/ui/rack/RackViewModel.kt
++++ b/app/src/main/java/com/varcain/guitarrackcraft/ui/rack/RackViewModel.kt
+@@ -121,7 +121,7 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
+     private val _wavRepeat = MutableStateFlow(false)
+     val wavRepeat: StateFlow<Boolean> = _wavRepeat.asStateFlow()
+ 
+-    private val _wavProcessEffects = MutableStateFlow(false)
++    private val _wavProcessEffects = MutableStateFlow(true)
+     val wavProcessEffects: StateFlow<Boolean> = _wavProcessEffects.asStateFlow()
+ 
+     // Recording state
+@@ -133,6 +133,7 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
+ 
+     init {
+         val ctx = getApplication<Application>()
++        setWavProcessEffects(true)
+         val inputId = com.varcain.guitarrackcraft.engine.AudioSettingsManager.getInputDeviceId(ctx)
+         val outputId = com.varcain.guitarrackcraft.engine.AudioSettingsManager.getOutputDeviceId(ctx)
+         val bufSize = com.varcain.guitarrackcraft.engine.AudioSettingsManager.getBufferSize(ctx)
+@@ -151,6 +152,10 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
+             var latencySum = 0.0
+             var sampleCount = 0
+             while (true) {
++                if (_isEngineRunning.value && !AudioEngine.isRunning()) {
++                    _isEngineRunning.value = false
++                    _errorMessage.value = "Audio stream stopped. Press Start to restart."
++                }
+                 if (_isEngineRunning.value) {
+                     try {
+                         _inputLevel.value = AudioEngine.getInputLevel()
+diff --git a/tests/music/run.sh b/tests/music/run.sh
+new file mode 100755
+index 0000000..fd3a113
+--- /dev/null
++++ b/tests/music/run.sh
+@@ -0,0 +1,27 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd "$(dirname "$0")/../.."
++tmp=$(mktemp -d)
++trap 'rm -rf "$tmp"' EXIT
++python3 - "$tmp" <<'PY'
++import struct as s, pathlib, sys
++out=pathlib.Path(sys.argv[1])
++def chunk(k,v): return k+s.pack('<I',len(v))+v+(b'\0' if len(v)%2 else b'')
++def make(name,bits,fmt=1,ext=False,odd=False,ch=2,mask=3,nan=False):
++    n=bits//8; rate=48000
++    f=s.pack('<HHIIHH',65534 if ext else fmt,ch,rate,rate*ch*n,ch*n,bits)
++    if ext: f+=s.pack('<HHII',22,bits,mask,fmt)+bytes.fromhex('00001000800000aa00389b71')
++    values=[.5,0,0,-.5] if ch==2 else [0]*ch*2
++    if nan: values[0]=float('nan')
++    data=b''.join(s.pack('<f',v) if fmt==3 else int(v*(1<<(bits-1))).to_bytes(n,'little',signed=True) for v in values)
++    body=b'WAVE'+(chunk(b'JUNK',b'abc') if odd else b'')+chunk(b'fmt ',f)+chunk(b'data',data)
++    (out/name).write_bytes(b'RIFF'+s.pack('<I',len(body))+body)
++make('pcm16.wav',16); make('pcm24.wav',24); make('pcm32.wav',32); make('float32.wav',32,3)
++make('ext24.wav',24,ext=True); make('extfloat.wav',32,3,True); make('oddchunk.wav',16,odd=True)
++make('surround.wav',16,ch=6); make('badmask.wav',24,ext=True,mask=12); make('nan.wav',32,3,nan=True)
++(out/'truncated.wav').write_bytes((out/'pcm16.wav').read_bytes()[:-1]); (out/'badformat.wav').write_bytes(b'not a wave file')
++PY
++${CXX:-g++} -std=c++17 -Wall -Wextra -Werror -Itests/music/stubs -Iapp/src/main/cpp tests/music/test_music.cpp app/src/main/cpp/utils/WavIO.cpp -o "$tmp/test_music"
++"$tmp/test_music" "$tmp"
++${CXX:-g++} -std=c++17 -pthread -Itests/music/stubs -Iapp/src/main/cpp tests/music/test_routing.cpp app/src/main/cpp/engine/AudioEngine.cpp app/src/main/cpp/engine/AudioRecorder.cpp app/src/main/cpp/plugin/PluginChain.cpp app/src/main/cpp/utils/WavIO.cpp -o "$tmp/test_routing"
++"$tmp/test_routing" "$tmp"
+diff --git a/tests/music/stubs/android/log.h b/tests/music/stubs/android/log.h
+new file mode 100644
+index 0000000..ff6aa11
+--- /dev/null
++++ b/tests/music/stubs/android/log.h
+@@ -0,0 +1,5 @@
++#pragma once
++#define ANDROID_LOG_ERROR 6
++#define ANDROID_LOG_INFO 4
++#define ANDROID_LOG_WARN 5
++inline int __android_log_print(int, const char*, const char*, ...) { return 0; }
+diff --git a/tests/music/stubs/oboe/Oboe.h b/tests/music/stubs/oboe/Oboe.h
+new file mode 100644
+index 0000000..a65df00
+--- /dev/null
++++ b/tests/music/stubs/oboe/Oboe.h
+@@ -0,0 +1,62 @@
++#pragma once
++// Test-only fake audio endpoint. Never linked into Android builds.
++#include <cstdint>
++namespace oboe {
++enum class Direction { Input, Output };
++enum class AudioApi { AAudio, Unspecified };
++enum class PerformanceMode { None, LowLatency };
++enum class SharingMode { Shared, Exclusive };
++enum class AudioFormat { Float };
++enum class Usage { Media };
++enum class Result { OK, Error };
++enum class DataCallbackResult { Continue, Stop };
++inline const char* convertToText(Result) { return "mock"; }
++struct IntResult { explicit operator bool() const { return true; } int32_t value() const { return 0; } };
++class AudioStream {
++public:
++    AudioApi getAudioApi() { return AudioApi::AAudio; }
++    SharingMode getSharingMode() { return SharingMode::Shared; }
++    PerformanceMode getPerformanceMode() { return PerformanceMode::None; }
++    AudioFormat getFormat() { return AudioFormat::Float; }
++    int32_t getFramesPerBurst() { return 192; }
++    int32_t getChannelCount() { return 2; }
++    int32_t getSampleRate() { return 48000; }
++    int32_t getBufferSizeInFrames() { return 2048; }
++    int32_t getBufferCapacityInFrames() { return 4096; }
++    int64_t getFramesWritten() { return 0; }
++    int64_t getFramesRead() { return 0; }
++    IntResult getXRunCount() { return {}; }
++    IntResult setBufferSizeInFrames(int32_t) { return {}; }
++    Result requestStart() { return Result::OK; }
++    Result stop() { return Result::OK; }
++    Result close() { return Result::OK; }
++};
++class AudioStreamCallback {
++public:
++    virtual ~AudioStreamCallback() = default;
++    virtual DataCallbackResult onAudioReady(AudioStream*, void*, int32_t)=0;
++    virtual void onErrorBeforeClose(AudioStream*, Result)=0;
++    virtual void onErrorAfterClose(AudioStream*, Result)=0;
++};
++inline AudioStream* mockStream = nullptr;
++inline int mockInputOpens = 0;
++class AudioStreamBuilder {
++    Direction direction = Direction::Output;
++public:
++    AudioStreamBuilder* setDirection(Direction d) { direction=d; return this; }
++    AudioStreamBuilder* setAudioApi(AudioApi) { return this; }
++    AudioStreamBuilder* setPerformanceMode(PerformanceMode) { return this; }
++    AudioStreamBuilder* setSharingMode(SharingMode) { return this; }
++    AudioStreamBuilder* setFormat(AudioFormat) { return this; }
++    AudioStreamBuilder* setChannelCount(int32_t) { return this; }
++    AudioStreamBuilder* setSampleRate(int32_t) { return this; }
++    AudioStreamBuilder* setUsage(Usage) { return this; }
++    AudioStreamBuilder* setCallback(AudioStreamCallback*) { return this; }
++    AudioStreamBuilder* setDeviceId(int32_t) { return this; }
++    AudioStreamBuilder* setFramesPerCallback(int32_t) { return this; }
++    Result openStream(AudioStream** s) {
++        if (direction==Direction::Input) ++mockInputOpens;
++        *s = mockStream = new AudioStream; return Result::OK;
++    }
++};
++}
+diff --git a/tests/music/stubs/oboe/OboeExtensions.h b/tests/music/stubs/oboe/OboeExtensions.h
+new file mode 100644
+index 0000000..f7efcd3
+--- /dev/null
++++ b/tests/music/stubs/oboe/OboeExtensions.h
+@@ -0,0 +1,8 @@
++#pragma once
++#include "Oboe.h"
++namespace oboe { struct OboeExtensions {
++    static void setMMapEnabled(bool) {}
++    static bool isMMapSupported() { return false; }
++    static bool isMMapEnabled() { return false; }
++    static bool isMMapUsed(AudioStream*) { return false; }
++}; }
+diff --git a/tests/music/test_music.cpp b/tests/music/test_music.cpp
+new file mode 100644
+index 0000000..5d0c7e7
+--- /dev/null
++++ b/tests/music/test_music.cpp
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "engine/StereoPlayback.h"
++#include "utils/WavIO.h"
++#include <cassert>
++#include <iostream>
++#include <cmath>
++#include <string>
++using namespace guitarrackcraft;
++int main(int argc, char** argv) {
++    assert(argc == 2);
++    const std::string path = argv[1];
++    std::vector<float> samples, stereo;
++    uint32_t rate = 0, channels = 0;
++    for (auto name : {"pcm16.wav", "pcm24.wav", "pcm32.wav", "float32.wav", "ext24.wav", "extfloat.wav", "oddchunk.wav"}) {
++        assert(readWavFile(path+"/"+name,samples,rate,channels));
++        assert(rate==48000 && channels==2 && samples.size()==4);
++        assert(std::abs(samples[0]-0.5f)<1e-6f && samples[1]==0);
++        assert(samples[2]==0 && std::abs(samples[3]+0.5f)<1e-6f);
++        assert(makeStereoPlayback(samples, channels, rate, 48000, stereo));
++        assert(stereo == samples);
++        std::cout << name << ": PASS\n";
++    }
++    for (auto name : {"truncated.wav", "badformat.wav", "surround.wav", "badmask.wav", "nan.wav"}) {
++        assert(!readWavFile(path+"/"+name,samples,rate,channels));
++        std::cout << name << ": correctly rejected\n";
++    }
++    assert(makeStereoPlayback({1,0,0,1},2,48000,48000,stereo));
++    float l[4], r[4];
++    assert(copyStereoPlayback(stereo,0,l,r,4)==2);
++    assert(l[0]==1 && r[0]==0 && l[1]==0 && r[1]==1 && l[2]==0 && r[2]==0 && l[3]==0 && r[3]==0);
++    assert(copyStereoPlayback(stereo,1,l,r,4)==1 && l[0]==0 && r[0]==1 && l[1]==0 && r[1]==0);
++    assert(copyStereoPlayback(stereo,4,l,r,4)==0 && l[0]==0 && r[0]==0);
++    assert(makeStereoPlayback({1,0,1,0},2,24000,48000,stereo));
++    for (size_t i=0;i<stereo.size();i+=2) assert(stereo[i]==1 && stereo[i+1]==0);
++    assert(makeStereoPlayback({1,-1},1,48000,48000,stereo));
++    assert((stereo==std::vector<float>{1,1,-1,-1}));
++    assert(!makeStereoPlayback({1,2,3},2,48000,48000,stereo));
++    assert(!makeStereoPlayback({1,2,3},3,48000,48000,stereo));
++    std::cout << "Stereo separation, mono duplication, resampling, seek and EOF: PASS\n";
++}
+diff --git a/tests/music/test_routing.cpp b/tests/music/test_routing.cpp
+new file mode 100644
+index 0000000..a6ab910
+--- /dev/null
++++ b/tests/music/test_routing.cpp
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "engine/AudioEngine.h"
++#include <cassert>
++#include <iostream>
++#include <algorithm>
++using namespace guitarrackcraft;
++class Gain : public IPlugin {
++public:
++    int calls=0;
++    void activate(float rate, uint32_t frames) override { assert(rate==48000 && frames==1024); }
++    void deactivate() override {}
++    void process(const float* const* in,float* const* out,uint32_t n) override {
++        ++calls;
++        for (uint32_t i=0;i<n;i++) { out[0][i]=in[0][i]*0.5f;out[1][i]=in[1][i]*0.5f; }
++    }
++    PluginInfo getInfo() const override { return {}; }
++    void setParameter(uint32_t,float) override {}
++    float getParameter(uint32_t) const override { return 0; }
++    uint32_t getNumInputPorts() const override { return 2; }
++    uint32_t getNumOutputPorts() const override { return 2; }
++};
++int main(int argc,char** argv) {
++    assert(argc==2);
++    AudioEngine e;
++    assert(e.start());
++    assert(oboe::mockInputOpens==0);
++    auto p=std::make_unique<Gain>(); auto* g=p.get();
++    e.getChain().addPlugin(std::move(p));
++    assert(e.loadWav(std::string(argv[1])+"/pcm16.wav"));
++    float output[8]{};
++    e.wavPlay();
++    e.onAudioReady(oboe::mockStream,output,4);
++    assert(g->calls==1 && output[0]==0.25f && output[1]==0 && output[2]==0 && output[3]==-0.25f);
++    assert(output[4]==0 && output[5]==0 && output[6]==0 && output[7]==0);
++    assert(!e.isWavPlaying());
++    e.onAudioReady(oboe::mockStream,output,4);
++    assert(g->calls==2 && std::all_of(output,output+8,[](float x){return x==0;}));
++    e.setWavBypassChain(true); e.wavSeekToFrame(0); e.wavPlay();
++    e.onAudioReady(oboe::mockStream,output,4);
++    assert(g->calls==2 && output[0]==0.5f && output[1]==0 && output[2]==0 && output[3]==-0.5f);
++    e.stop();
++    std::cout << "Mock output: WAV -> gain plugin (L/R independent), bypass, EOF silence, no mic: PASS\n";
++}
+diff --git a/vsthost_lib/src/main/cpp/vst/WineVstPlugin.cpp b/vsthost_lib/src/main/cpp/vst/WineVstPlugin.cpp
+index 78ada8f..0381240 100644
+--- a/vsthost_lib/src/main/cpp/vst/WineVstPlugin.cpp
++++ b/vsthost_lib/src/main/cpp/vst/WineVstPlugin.cpp
+@@ -131,6 +131,8 @@ WineVstPlugin::~WineVstPlugin() {
+ 
+ void WineVstPlugin::activate(float sampleRate, uint32_t bufferSize) {
+     if (active_.load()) return;
++    outputPrimed_ = false;
++    underruns_.store(0, std::memory_order_relaxed);
+     sampleRate_ = sampleRate;
+     bufferSize_ = bufferSize ? bufferSize : 1024;
+     interleaved_.assign(static_cast<size_t>(bufferSize_) * 2, 0.0f);
+@@ -325,20 +327,32 @@ void WineVstPlugin::process(const float* const* inputs,
+         interleaved_[2 * i + 0] = inL ? inL[i] : 0.0f;
+         interleaved_[2 * i + 1] = inR ? inR[i] : 0.0f;
+     }
+-    ring_->pushInput(interleaved_.data(), static_cast<int32_t>(numFrames));
+-
+-    // 2) pull processed output. There's a ≥1-block round-trip latency by
+-    //    design; pulled < numFrames is expected at startup and on any
+-    //    transient stall. Zero-fill the gap (don't reuse stale data) and
+-    //    bump the underrun counter. Never zero-pad inputs upstream.
+-    const int32_t pulled = ring_->pullAudio(outputs[0], outputs[1], static_cast<int32_t>(numFrames));
+-    if (pulled < static_cast<int32_t>(numFrames)) {
+-        for (int32_t i = pulled; i < static_cast<int32_t>(numFrames); ++i) {
+-            outputs[0][i] = 0.0f;
+-            if (outputs[1]) outputs[1][i] = 0.0f;
++    const int32_t pushed = ring_->pushInput(interleaved_.data(), static_cast<int32_t>(numFrames));
++    if (pushed != static_cast<int32_t>(numFrames)) underruns_.fetch_add(1, std::memory_order_relaxed);
++
++    // Music playback tolerates latency. Accumulate several processed blocks
++    // before pulling; on starvation re-prime instead of consuming fragments.
++    const auto* shm = ring_->raw();
++    const uint64_t head = __atomic_load_n(&shm->audio_head, __ATOMIC_ACQUIRE);
++    const uint64_t tail = __atomic_load_n(&shm->audio_tail, __ATOMIC_RELAXED);
++    const uint64_t available = head - tail;
++    const uint64_t target = std::min<uint64_t>(VSTPOC_AUDIO_RING_FRAMES / 2,
++                                               std::max<uint64_t>(3072, numFrames * 3ULL));
++    if (!outputPrimed_ && available >= target) outputPrimed_ = true;
++    int32_t pulled = 0;
++    if (outputPrimed_) {
++        if (available >= numFrames) {
++            pulled = ring_->pullAudio(outputs[0], outputs[1], static_cast<int32_t>(numFrames));
++        } else {
++            outputPrimed_ = false;
++            underruns_.fetch_add(1, std::memory_order_relaxed);
+         }
+-        underruns_.fetch_add(1, std::memory_order_relaxed);
+     }
++    for (int32_t i = pulled; i < static_cast<int32_t>(numFrames); ++i) {
++        outputs[0][i] = 0.0f;
++        if (outputs[1]) outputs[1][i] = 0.0f;
++    }
++
+ }
+ 
+ int32_t WineVstPlugin::getEditorWidth() const {
+diff --git a/vsthost_lib/src/main/cpp/vst/WineVstPlugin.h b/vsthost_lib/src/main/cpp/vst/WineVstPlugin.h
+index 8c14e7b..1475487 100644
+--- a/vsthost_lib/src/main/cpp/vst/WineVstPlugin.h
++++ b/vsthost_lib/src/main/cpp/vst/WineVstPlugin.h
+@@ -96,6 +96,7 @@ private:
+     bool restoreGuestStateBlob(const std::vector<uint8_t>& blob) const;
+ 
+     std::atomic<int32_t> underruns_{0};
++    bool outputPrimed_ = false; // audio thread only while active
+ };
+ 
+ } // namespace vsthost
+
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -48,14 +48,14 @@
+     ndkVersion = toolchain.getProperty("ndk.version")
+ 
+     defaultConfig {
+-        applicationId = "com.varcain.guitarrackcraft"
++        applicationId = "com.varcain.guitarrackcraft.musicstereo"
+         minSdk = libs.versions.minSdk.get().toInt()
+         targetSdk = 35
+         // Releases set these with -PgrcVersionCode / -PgrcVersionName (CI:
+         // build-deploy.yml); a local device install can pass a higher code the
+         // same way. The fallbacks are the development defaults.
+         versionCode = providers.gradleProperty("grcVersionCode").map { it.toInt() }.getOrElse(100)  // 0.1
+-        versionName = providers.gradleProperty("grcVersionName").getOrElse("0.1-main")
++        versionName = providers.gradleProperty("grcVersionName").getOrElse("0.1-music-stereo")
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+         vectorDrawables {
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -18,5 +18,5 @@
+   along with Guitar RackCraft. If not, see <https://www.gnu.org/licenses/>.
+ -->
+ <resources>
+-    <string name="app_name">Guitar RackCraft</string>
++    <string name="app_name">Guitar RackCraft Music Stereo</string>
+ </resources>
+--- a/app/src/main/cpp/plugin/lv2/LV2PluginFactory.cpp
++++ b/app/src/main/cpp/plugin/lv2/LV2PluginFactory.cpp
+@@ -81,8 +81,8 @@
+         scanPlugins(lv2Path_);
+     }
+     const char* fallbackPaths[] = {
+-        "/data/data/com.varcain.guitarrackcraft/files/lv2",
+-        "/sdcard/Android/data/com.varcain.guitarrackcraft/files/lv2",
++        "/data/data/com.varcain.guitarrackcraft.musicstereo/files/lv2",
++        "/sdcard/Android/data/com.varcain.guitarrackcraft.musicstereo/files/lv2",
+         nullptr
+     };
+     for (int i = 0; fallbackPaths[i]; ++i) {
+--- a/app/src/main/cpp/x11/X11NativeDisplay.cpp
++++ b/app/src/main/cpp/x11/X11NativeDisplay.cpp
+@@ -687,7 +687,7 @@
+                 auto colon = pkg.find(':');
+                 if (colon != std::string::npos) pkg.resize(colon);
+             }
+-            if (pkg.empty()) pkg = "com.varcain.guitarrackcraft";
++            if (pkg.empty()) pkg = "com.varcain.guitarrackcraft.musicstereo";
+             return "/data/data/" + pkg + "/cache/x11_focus_mode.txt";
+         }();
+         uint32_t v = 0;
