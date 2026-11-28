@@ -25,8 +25,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
+    branches: [music-stereo]
+    paths: ['MusicStereo.patch']
   workflow_dispatch:
 
 permissions:
@@ -49,8 +49,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+      - name: Apply stereo music patch
+        run: git apply --check MusicStereo.patch && git apply MusicStereo.patch
       - name: Install test dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake g++ libxcb1-dev
+      - name: Test stereo audio routing and WAV formats
+        run: bash tests/music/run.sh
       - name: Build and run X11 unit tests
         run: |
           mkdir -p build/tests && cd build/tests
@@ -59,6 +63,7 @@ jobs:
           ctest --output-on-failure
 
   components:
+    needs: test-x11
     uses: ./.github/workflows/components.yml
 
   # Packages what the component jobs built: packs the VST host stack, stages
@@ -73,6 +78,8 @@ jobs:
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6  # v2.0.0
         with: { android: false, preinstalled-runtimes: false, dotnet: true, haskell: true, large-packages: true, docker-images: true, swap-storage: true }
       - uses: actions/checkout@v4
+      - name: Apply stereo music patch
+        run: git apply --check MusicStereo.patch && git apply MusicStereo.patch
 
       # patch for apply-patches.sh; patchelf and readelf (binutils) for the pack.
       - name: System dependencies
@@ -130,7 +137,7 @@ jobs:
       - name: Upload full debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: gxrc-full-vst-${{ github.sha }}
+          name: MusicStereo-APK-${{ github.sha }}
           path: app/build/outputs/apk/full/debug/*.apk
           if-no-files-found: error
           retention-days: 90
