@@ -25,11 +25,13 @@ name: CI
 
 on:
   push:
-    branches: [music-stereo]
+    branches: [music-stereo, music-stability]
     paths:
       - 'MusicStereo.patch'
       - '3rd_party/patches/**'
       - 'app/src/**'
+      - 'vsthost_lib/**'
+      - 'tests/music/**'
       - '.github/workflows/ci.yml'
   workflow_dispatch:
 
@@ -59,6 +61,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cmake g++ libxcb1-dev
       - name: Test stereo audio routing and WAV formats
         run: bash tests/music/run.sh
+      - name: Test guest complete-block ring policy
+        if: github.ref_name == 'music-stability'
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -Ivsthost_lib/external tests/music/test_guest_ring.c -o /tmp/test_guest_ring
+          /tmp/test_guest_ring
       - name: Build and run X11 unit tests
         run: |
           mkdir -p build/tests && cd build/tests
