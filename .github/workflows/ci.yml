@@ -26,7 +26,11 @@ name: CI
 on:
   push:
     branches: [music-stereo]
-    paths: ['MusicStereo.patch']
+    paths:
+      - 'MusicStereo.patch'
+      - '3rd_party/patches/**'
+      - 'app/src/**'
+      - '.github/workflows/ci.yml'
   workflow_dispatch:
 
 permissions:
