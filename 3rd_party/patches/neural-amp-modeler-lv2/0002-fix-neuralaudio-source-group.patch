@@ -12,3 +12,24 @@ diff --git a/deps/NeuralAudio/NeuralAudio/CMakeLists.txt b/deps/NeuralAudio/Neur
 +source_group(NeuralAudio FILES ${SOURCES})
 +source_group(NAM FILES ${NAM_SOURCES})
 +source_group(RTNeural-NAM FILES ${RTNEURAL_WN_SOURCES})
+diff --git a/deps/NeuralAudio/NeuralAudioCAPI/CMakeLists.txt b/deps/NeuralAudio/NeuralAudioCAPI/CMakeLists.txt
+--- a/deps/NeuralAudio/NeuralAudioCAPI/CMakeLists.txt
++++ b/deps/NeuralAudio/NeuralAudioCAPI/CMakeLists.txt
+@@ -8,4 +8,4 @@
+ 
+ target_link_libraries(NeuralAudioCAPI PRIVATE NeuralAudio)
+ 
+-source_group(NeuralAudioCAPI ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCES})
++source_group(NeuralAudioCAPI FILES ${SOURCES})
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -46,7 +46,7 @@
+ target_link_libraries(neural_amp_modeler PRIVATE NeuralAudio)
+ 
+ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCES})
+-source_group(NAM ${CMAKE_CURRENT_SOURCE_DIR} FILES ${NA_SOURCES})
++source_group(NAM FILES ${NA_SOURCES})
+ 
+ option(DISABLE_DENORMALS "Disable floating point denormals" ON)
+ 
