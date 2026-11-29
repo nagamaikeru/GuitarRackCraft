@@ -150,6 +150,8 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
             var cpuSum = 0f
             var latencySum = 0.0
             var sampleCount = 0
+            var previousXruns = -1
+            var diagnosticSeconds = 0
             while (true) {
                 if (_isEngineRunning.value) {
                     try {
@@ -164,6 +166,14 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
                             _cpuLoad.value = cpuSum / sampleCount
                             _latencyMs.value = latencySum / sampleCount
                             _xRunCount.value = AudioEngine.getXRunCount()
+                            diagnosticSeconds++
+                            if (previousXruns != _xRunCount.value || diagnosticSeconds >= 5) {
+                                android.util.Log.i("MusicDiagnostics",
+                                    "xruns=${_xRunCount.value} hostCpu=${_cpuLoad.value} " +
+                                        "latencyMs=${_latencyMs.value} playing=${_isWavPlaying.value}")
+                                previousXruns = _xRunCount.value
+                                diagnosticSeconds = 0
+                            }
                             cpuSum = 0f
                             latencySum = 0.0
                             sampleCount = 0
