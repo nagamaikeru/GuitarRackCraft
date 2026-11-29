@@ -1448,7 +1448,15 @@ int main(int argc, char** argv) {
          * generating a ~93 Hz envelope that sounds like nasty digital
          * crackle even at low input levels. Pacing the loop on input
          * availability makes vst_host run at the mic rate naturally. */
-        if (__atomic_load_n(&shm->mic_active, __ATOMIC_RELAXED)) {
+        // Do not consume input until the entire processed block will fit.
+        // Only the guest writes audio_head; the host can only increase free space.
+        if (!vstpoc_ring_has_space(
+                __atomic_load_n(&shm->audio_head, __ATOMIC_RELAXED),
+                __atomic_load_n(&shm->audio_tail, __ATOMIC_ACQUIRE), kBlockSize)) {
+            Sleep(1);
+            continue;
+        }
+        if (__atomic_load_n(&shm->mic_active, __ATOMIC_ACQUIRE)) {
             uint64_t inh = 0, int_ = 0, avail = 0;
             int waited_ms = 0;
             for (;;) {
@@ -1458,13 +1466,10 @@ int main(int argc, char** argv) {
                 avail = inh - int_;
                 if (avail >= kBlockSize) break;
                 Sleep(1);
-                if (++waited_ms > 100) break;  /* mic stalled — emit silence */
+                if (++waited_ms > 100) break;  /* service messages/state again */
             }
             if (avail >= kBlockSize) {
-                /* Cap latency: if backlog grew, drop oldest. */
-                if (avail > (uint64_t)kBlockSize * 4) {
-                    int_ = inh - (uint64_t)kBlockSize * 2;
-                }
+                /* Music mode: preserve queued input, in order. */
                 for (int i = 0; i < kBlockSize; i++) {
                     uint64_t idx = (int_ + (uint64_t)i) & (VSTPOC_AUDIO_RING_FRAMES - 1);
                     in_l[i] = shm->audio_in[idx * 2 + 0];
@@ -1473,7 +1478,7 @@ int main(int argc, char** argv) {
                 __atomic_store_n(&shm->audio_in_tail,
                                  int_ + (uint64_t)kBlockSize, __ATOMIC_RELEASE);
             } else {
-                for (int i = 0; i < kBlockSize; i++) { in_l[i] = 0; in_r[i] = 0; }
+                continue;  /* no complete input block yet; do not synthesize a gap */
             }
         } else {
             for (int i = 0; i < kBlockSize; i++) { in_l[i] = 0; in_r[i] = 0; }
@@ -1515,11 +1520,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        /* push output, dropping samples if ring full */
+        /* Space was reserved logically before consuming input; publish a full block. */
         uint64_t ah = __atomic_load_n(&shm->audio_head, __ATOMIC_RELAXED);
-        uint64_t at = __atomic_load_n(&shm->audio_tail, __ATOMIC_ACQUIRE);
-        uint64_t space = VSTPOC_AUDIO_RING_FRAMES - (ah - at);
-        uint64_t push = space < kBlockSize ? space : kBlockSize;
+        uint64_t push = kBlockSize;
         for (uint64_t i = 0; i < push; i++) {
             uint64_t idx = (ah + i) & (VSTPOC_AUDIO_RING_FRAMES - 1);
             shm->audio[idx * 2 + 0] = out_l[i];
@@ -1528,8 +1531,7 @@ int main(int argc, char** argv) {
         __atomic_store_n(&shm->audio_head, ah + push, __ATOMIC_RELEASE);
         __atomic_add_fetch(&shm->guest_frames_produced, push, __ATOMIC_RELAXED);
 
-        /* throttle: don't melt the CPU if the host isn't consuming */
-        if (space < kBlockSize) Sleep(1);
+        /* The next iteration checks backpressure before processing. */
     }
 
 teardown:
