@@ -33,6 +33,8 @@ on:
       - 'vsthost_lib/**'
       - 'tests/music/**'
       - '.github/workflows/ci.yml'
+  pull_request:
+    branches: [music-stability]
   workflow_dispatch:
 
 permissions:
@@ -62,7 +64,6 @@ jobs:
       - name: Test stereo audio routing and WAV formats
         run: bash tests/music/run.sh
       - name: Test guest complete-block ring policy
-        if: github.ref_name == 'music-stability'
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Ivsthost_lib/external tests/music/test_guest_ring.c -o /tmp/test_guest_ring
           /tmp/test_guest_ring
