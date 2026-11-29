@@ -27,8 +27,33 @@ import java.io.File
 object WavPlayer {
     private val native get() = NativeEngine.getInstance()
 
-    fun load(file: File): Boolean = native.loadWav(file)
-    fun load(path: String): Boolean = native.loadWav(path)
+    fun load(file: File): Boolean = load(file.absolutePath)
+
+    fun load(path: String): Boolean {
+        val source = File(path)
+        if (!source.isFile) return false
+        // Keep ordinary WAV bit depth and samples intact; only decode other containers.
+        val isWav = source.inputStream().use { input ->
+            val header = ByteArray(12)
+            var read = 0
+            while (read < header.size) {
+                val n = input.read(header, read, header.size - read)
+                if (n < 0) break
+                read += n
+            }
+            read == 12 && String(header, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+                String(header, 8, 4, Charsets.US_ASCII) == "WAVE"
+        }
+        if (isWav) return native.loadWav(path)
+        val target = File.createTempFile("decoded_audio_", ".wav", source.absoluteFile.parentFile)
+        return try {
+            AudioFileDecoder.decode(source, target)
+            // Native load copies the samples into memory before returning.
+            native.loadWav(target.absolutePath)
+        } finally {
+            target.delete()
+        }
+    }
     fun unload() = native.unloadWav()
     fun play() = native.wavPlay()
     fun pause() = native.wavPause()
