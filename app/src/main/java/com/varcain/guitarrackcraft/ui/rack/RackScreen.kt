@@ -3033,7 +3033,7 @@ private fun WavLoadDialog(
                     ) {
                         Icon(Icons.Default.MusicNote, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Load WAV", style = MaterialTheme.typography.labelMedium)
+                        Text("Load audio", style = MaterialTheme.typography.labelMedium)
                     }
                     OutlinedButton(
                         onClick = onLoadRecordings,
@@ -3152,7 +3152,7 @@ private fun WavLoadDialog(
                 } else if (!isEngineRunning) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Start the engine to load a WAV file",
+                        text = "Start the engine to load an audio file",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
