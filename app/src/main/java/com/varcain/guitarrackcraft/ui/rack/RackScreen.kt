@@ -1642,10 +1642,12 @@ fun PluginCard(
                             val initialPlatform = when (request.kind) {
                                 VstWinePickerKind.IR -> "ir"
                                 VstWinePickerKind.MODEL -> "nam"
+                                VstWinePickerKind.SOFA -> "nam" // hidden for SOFA requests
                             }
                             val initialGear = if (request.kind == VstWinePickerKind.IR) "ir" else null
                             onNavigateToTone3000(null, initialGear, initialPlatform, request.pluginIndex, null)
                         },
+                        showTone3000 = request.kind != VstWinePickerKind.SOFA,
                         dismissBeforeTone3000 = false,
                         onDismiss = {
                             showVstWineFilePicker = false
@@ -2213,7 +2215,8 @@ private data class X11FilePickerConfig(
 
 private enum class VstWinePickerKind {
     MODEL,
-    IR
+    IR,
+    SOFA
 }
 
 private data class VstWineFilePickerRequest(
@@ -2271,6 +2274,12 @@ private fun getVstWineFilePickerConfig(
         haystack.contains("model")
 
     return when {
+        haystack.contains(".sofa") || Regex("""\bsofa\b""").containsMatchIn(haystack) -> VstWinePickerKind.SOFA to X11FilePickerConfig(
+            title = "Select HRTF (SOFA)",
+            storageDirs = listOf("hrtf_sofa"),
+            extensions = setOf("sofa"),
+            builtInItems = emptyList()
+        )
         isIr -> VstWinePickerKind.IR to X11FilePickerConfig(
             title = "Select Impulse Response",
             storageDirs = listOf("ir_models"),
@@ -2290,7 +2299,7 @@ private fun getVstWineFilePickerConfig(
 private fun mimeTypesForVstWinePicker(request: VstWineFilePickerRequest): Array<String> =
     when (request.kind) {
         VstWinePickerKind.IR -> arrayOf("audio/*", "*/*")
-        VstWinePickerKind.MODEL -> arrayOf("*/*")
+        VstWinePickerKind.MODEL, VstWinePickerKind.SOFA -> arrayOf("*/*")
     }
 
 @Composable
@@ -2712,7 +2721,11 @@ private fun copySafUriForVstWinePicker(
     val fileName = resolvePickedFileName(
         context,
         uri,
-        if (request.kind == VstWinePickerKind.IR) "ir" else "model",
+        when (request.kind) {
+            VstWinePickerKind.IR -> "ir"
+            VstWinePickerKind.MODEL -> "model"
+            VstWinePickerKind.SOFA -> "hrtf"
+        },
         request.config.extensions + if (request.kind == VstWinePickerKind.MODEL) setOf("zip") else emptySet()
     )
 
@@ -2733,10 +2746,16 @@ private fun copySafUriForVstWinePicker(
     } else {
         val destDir = java.io.File(context.filesDir, storageDir)
         destDir.mkdirs()
-        val destFile = java.io.File(destDir, fileName)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            destFile.outputStream().use { output -> input.copyTo(output) }
-        } ?: throw IOException("Could not open picked URI")
+        val destFile = if (request.kind == VstWinePickerKind.SOFA)
+            uniqueVstWineDestinationFile(destDir, fileName) else java.io.File(destDir, fileName)
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                destFile.outputStream().use { output -> input.copyTo(output) }
+            } ?: throw IOException("Could not open picked URI")
+        } catch (e: Exception) {
+            if (request.kind == VstWinePickerKind.SOFA) destFile.delete()
+            throw e
+        }
         destFile
     }
 
