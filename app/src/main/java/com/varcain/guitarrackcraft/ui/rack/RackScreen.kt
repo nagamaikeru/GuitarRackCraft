@@ -318,25 +318,11 @@ fun RackScreen(
 
     val scope = rememberCoroutineScope()
     val wavFilePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        uri?.let { selectedUri ->
-            scope.launch {
-                val cacheFile = File(context.cacheDir, "wav_playback_${System.currentTimeMillis()}.wav")
-                try {
-                    withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(selectedUri)?.use { input ->
-                            cacheFile.outputStream().use { output ->
-                                input.copyTo(output)
-                            }
-                        }
-                    }
-                    val fileName = selectedUri.lastPathSegment ?: cacheFile.name
-                    viewModel.loadWav(cacheFile.absolutePath, fileName)
-                } catch (e: Exception) {
-                    viewModel.loadWav("")
-                }
-            }
+        uri?.let {
+            runCatching { context.contentResolver.takePersistableUriPermission(it, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            viewModel.loadWav(it.toString(), it.lastPathSegment?.substringAfterLast('/'))
         }
     }
 
@@ -347,12 +333,6 @@ fun RackScreen(
             delay(200)
         }
     }
-    LaunchedEffect(isWavPlaying, wavRepeat, wavPositionSec, wavDurationSec) {
-        if (!isWavPlaying && wavRepeat && wavLoaded && wavDurationSec > 0 && wavPositionSec >= wavDurationSec - 0.3) {
-            viewModel.wavRestart()
-        }
-    }
-
     var showPresetSheet by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -537,6 +517,13 @@ fun RackScreen(
                                 onDismissRequest = { showOverflowMenu = false }
                             ) {
                                 DropdownMenuItem(
+                                    text = { Text("Music input & headphone EQ") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        context.startActivity(android.content.Intent(context, com.varcain.guitarrackcraft.engine.MusicSettingsActivity::class.java))
+                                    }
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Settings") },
                                     onClick = {
                                         showOverflowMenu = false
@@ -680,7 +667,7 @@ fun RackScreen(
             durationSec = wavDurationSec,
             isPlaying = isWavPlaying,
             repeat = wavRepeat,
-            onLoadWav = { wavFilePickerLauncher.launch("audio/*") },
+            onLoadWav = { wavFilePickerLauncher.launch(arrayOf("audio/*", "application/octet-stream")) },
             onLoadRecordings = { showRecordingPicker = true },
             onPlayPause = { if (isWavPlaying) viewModel.wavPause() else viewModel.wavPlay() },
             onRestart = { viewModel.wavRestart() },

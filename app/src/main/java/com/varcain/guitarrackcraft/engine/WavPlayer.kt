@@ -1,65 +1,123 @@
-/*
- * Copyright (C) 2026 Kamil Lulko <kamil.lulko@gmail.com>
- *
- * This file is part of Guitar RackCraft.
- *
- * Guitar RackCraft is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
- *
- * Guitar RackCraft is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with Guitar RackCraft. If not, see <https://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-3.0-or-later
 package com.varcain.guitarrackcraft.engine
 
+import android.content.Context
+import android.net.Uri
+import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
+import java.nio.ByteBuffer
+import java.util.concurrent.CancellationException
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Facade for WAV real-time playback methods.
- */
 object WavPlayer {
-    private val native get() = NativeEngine.getInstance()
+    data class Track(val name: String="",val ready: Boolean=false,val error: String?=null)
+    val track=MutableStateFlow(Track())
+    private val executor=Executors.newSingleThreadExecutor { r -> Thread(r,"Music decode") }
+    private val generation=AtomicLong()
+    private var task: Future<*>?=null
+    private val native get()=NativeEngine.getInstance()
+    @Volatile private var source: Uri?=null
+    @Volatile private var app: Context?=null
+    @Volatile internal var wantPlay=false
+    @Volatile internal var repeat=false
+    @Volatile internal var live=false
+    @Volatile private var readyToken=-1L
+    @Volatile private var eofToken=-1L
 
-    fun load(file: File): Boolean = load(file.absolutePath)
-
-    fun load(path: String): Boolean {
-        val source = File(path)
-        if (!source.isFile) return false
-        // Keep ordinary WAV bit depth and samples intact; only decode other containers.
-        val isWav = source.inputStream().use { input ->
-            val header = ByteArray(12)
-            var read = 0
-            while (read < header.size) {
-                val n = input.read(header, read, header.size - read)
-                if (n < 0) break
-                read += n
+    internal fun attach(ctx: Context) { app=ctx.applicationContext }
+    @Synchronized fun load(ctx: Context,path: String,name: String) {
+        attach(ctx)
+        MusicService.stopCaptureForFile(ctx)
+        val parsed=Uri.parse(path)
+        val uri=if(parsed.scheme=="content" || parsed.scheme=="file") parsed else Uri.fromFile(File(path))
+        source=uri; live=false; wantPlay=false
+        submit(uri,name,0.0,false)
+    }
+    @Synchronized private fun submit(uri: Uri,name: String,seconds: Double,resume: Boolean) {
+        val ctx=requireNotNull(app)
+        val token=generation.incrementAndGet()
+        task?.cancel(true)
+        native.wavPause()
+        track.value=Track(name)
+        wantPlay=resume
+        task=executor.submit {
+            try {
+                val sink=object: PcmSink {
+                    override fun checkActive() {
+                        if(generation.get()!=token || Thread.currentThread().isInterrupted) throw CancellationException()
+                    }
+                    override fun begin(rate: Int,startFrame: Long,duration: Double) {
+                        checkActive()
+                        val device=MusicRoutes.find(ctx) ?: error("Connect headphones or enable the speaker in Music settings")
+                        EqProfiles.apply(ctx,EqProfiles.load(ctx,device),rate)
+                        check(native.nativeBeginMusic(token,rate,startFrame,duration,device.id)) {
+                            if(native.nativeMusicStats()[0]==4) "EQ filter does not match $rate Hz"
+                            else "Unable to open $rate Hz stereo on ${device.productName} or configure the VST" }
+                        checkActive()
+                        MusicRoutes.bind(device)
+                        readyToken=token; track.value=Track(name,true)
+                        if(wantPlay) native.wavPlay()
+                    }
+                    override fun write(pcm: ByteBuffer,frames: Int)=offer(token,pcm,frames)
+                }
+                AudioFileDecoder.stream(ctx,uri,seconds,sink)
+                sink.checkActive()
+                native.nativeEndMusic(token)
+                eofToken=token
+            } catch(_: CancellationException) {
+            } catch(_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch(e: Exception) {
+                if(generation.get()==token) { wantPlay=false; native.wavPause(); track.value=Track(name,error=e.message ?: "Audio decode failed"); Log.e("MusicDecode",name,e) }
             }
-            read == 12 && String(header, 0, 4, Charsets.US_ASCII) == "RIFF" &&
-                String(header, 8, 4, Charsets.US_ASCII) == "WAVE"
-        }
-        if (isWav) return native.loadWav(path)
-        val target = File.createTempFile("decoded_audio_", ".wav", source.absoluteFile.parentFile)
-        return try {
-            AudioFileDecoder.decode(source, target)
-            // Native load copies the samples into memory before returning.
-            native.loadWav(target.absolutePath)
-        } finally {
-            target.delete()
         }
     }
-    fun unload() = native.unloadWav()
-    fun play() = native.wavPlay()
-    fun pause() = native.wavPause()
-    fun seek(positionSec: Double) = native.wavSeek(positionSec)
-    fun getDurationSec(): Double = native.getWavDurationSec()
-    fun getPositionSec(): Double = native.getWavPositionSec()
-    fun isPlaying(): Boolean = native.isWavPlaying()
-    fun isLoaded(): Boolean = native.isWavLoaded()
+    internal fun offer(token: Long,pcm: ByteBuffer,frames: Int) {
+        var off=0
+        while(off<frames) {
+            if(generation.get()!=token || Thread.currentThread().isInterrupted) throw CancellationException()
+            val n=native.nativeOfferMusic(token,pcm,off,frames-off)
+            if(n<0) error("Music render worker stopped")
+            if(n==0) Thread.sleep(3) else off+=n
+        }
+    }
+    @Synchronized internal fun beginLive(ctx: Context,rate: Int,device: Int): Long {
+        attach(ctx); val id=generation.incrementAndGet(); task?.cancel(true); source=null
+        wantPlay=false; readyToken=-1; track.value=Track()
+        check(native.nativeBeginMusic(id,rate,0,0.0,device)) { "Capture or EQ format unavailable at $rate Hz" }
+        live=true
+        return id
+    }
+    @Synchronized fun seek(positionSec: Double) {
+        val uri=source ?: return
+        if(!positionSec.isFinite()) return
+        submit(uri,track.value.name,positionSec.coerceAtLeast(0.0),wantPlay)
+    }
+    fun play() { app?.let { MusicService.play(it) } }
+    internal fun playWithFocus() {
+        if(!track.value.ready || live) return
+        if(finished()) { wantPlay=true; seek(0.0); return }
+        wantPlay=true; native.wavPlay()
+    }
+    fun pause() {
+        wantPlay=false; native.wavPause()
+        app?.let { MusicService.userPaused(it) }
+    }
+    internal fun pauseNative() { wantPlay=false; native.wavPause() }
+    internal fun finished()=readyToken==generation.get() && eofToken==readyToken &&
+        !native.isWavPlaying() && native.nativeMusicStats()[2]==0 && native.nativeMusicStats()[1]==0
+    @Synchronized fun unload() {
+        val token=generation.incrementAndGet()
+        task?.cancel(true); source=null; wantPlay=false; live=false
+        readyToken=-1; eofToken=-1; track.value=Track()
+        native.wavPause()
+        executor.execute { if(generation.get()==token) native.unloadWav() }
+    }
+    fun getDurationSec()=native.getWavDurationSec()
+    fun getPositionSec()=native.getWavPositionSec()
+    fun isPlaying()=native.isWavPlaying()
+    fun isLoaded()=track.value.ready
 }

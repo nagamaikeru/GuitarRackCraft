@@ -19,14 +19,11 @@
 
 package com.varcain.guitarrackcraft
 
-import android.Manifest
-import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -35,7 +32,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -87,12 +83,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-    }
-
-    private val requestPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        android.util.Log.d("MainActivity", "RECORD_AUDIO permission result: granted=$granted")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -246,10 +236,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            android.util.Log.d("MainActivity", "RECORD_AUDIO not granted, requesting...")
-            requestPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
+        // Music-only build: no microphone permission request.
     }
 
     override fun onPause() {
@@ -268,9 +255,9 @@ class MainActivity : ComponentActivity() {
         // When isFinishing() is false, the activity is being recreated (e.g. config change);
         // don't stop the engine so the new instance keeps the same running stream.
         android.util.Log.i("AudioLifecycle", "MainActivity.onDestroy (isFinishing=$isFinishing)")
-        if (isFinishing()) {
+        if (isFinishing() && !com.varcain.guitarrackcraft.engine.MusicService.active) {
             android.util.Log.i("AudioLifecycle", "MainActivity.onDestroy (finishing) -> stopEngine()")
-            AudioEngine.stop()
+            Thread { if (!com.varcain.guitarrackcraft.engine.MusicService.active) AudioEngine.stop() }.start()
         }
     }
 }

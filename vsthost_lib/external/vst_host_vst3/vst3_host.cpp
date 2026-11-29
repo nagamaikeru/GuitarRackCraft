@@ -2050,7 +2050,7 @@ static DWORD WINAPI audio_thread_proc(LPVOID arg)
     LARGE_INTEGER qpc_freq; QueryPerformanceFrequency(&qpc_freq);
     const double qpc_us_scale = 1000000.0 / (double)qpc_freq.QuadPart;
     auto qpc_us = [&]() -> uint64_t { LARGE_INTEGER c; QueryPerformanceCounter(&c); return (uint64_t)((double)c.QuadPart * qpc_us_scale); };
-    const uint64_t kBudgetUs = (uint64_t)blockFrames * 1000000ull / 48000ull; /* 512@48k ≈ 10667us */
+    const uint64_t kBudgetUs = (uint64_t)blockFrames * 1000000ull / g_shm->music_sample_rate;
 
     uint64_t stats_blocks = 0, stats_wait_loops = 0, stats_out_full = 0;
     uint64_t stats_partial_pushes = 0, stats_dropped_frames = 0;
@@ -2362,7 +2362,8 @@ int main(int argc, char** argv)
     setup.processMode        = kRealtime;
     setup.symbolicSampleSize = kSample32;
     setup.maxSamplesPerBlock = 512;
-    setup.sampleRate         = 48000.0;
+    if (!g_shm || !g_shm->music_sample_rate) { LOG("Missing host sample rate\n"); return 1; }
+    setup.sampleRate         = g_shm->music_sample_rate;
     if (processor->setupProcessing(setup) != kResultOk) {
         LOG("setupProcessing failed\n");
     }

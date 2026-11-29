@@ -36,6 +36,7 @@ import com.varcain.guitarrackcraft.engine.WavPlayer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -121,7 +122,7 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
     private val _wavRepeat = MutableStateFlow(false)
     val wavRepeat: StateFlow<Boolean> = _wavRepeat.asStateFlow()
 
-    private val _wavProcessEffects = MutableStateFlow(false)
+    private val _wavProcessEffects = MutableStateFlow(true)
     val wavProcessEffects: StateFlow<Boolean> = _wavProcessEffects.asStateFlow()
 
     // Recording state
@@ -133,6 +134,18 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         val ctx = getApplication<Application>()
+        WavPlayer.attach(ctx)
+        viewModelScope.launch {
+            WavPlayer.track.collect { t ->
+                _wavLoaded.value=t.ready
+                _loadedFileName.value=t.name.takeIf { it.isNotEmpty() }
+                _wavDurationSec.value=if(t.ready) WavPlayer.getDurationSec() else 0.0
+                _wavPositionSec.value=if(t.ready) WavPlayer.getPositionSec() else 0.0
+                _isWavPlaying.value=t.ready && WavPlayer.isPlaying()
+                if(t.error!=null) _errorMessage.value=t.error
+            }
+        }
+        setWavProcessEffects(true)
         val inputId = com.varcain.guitarrackcraft.engine.AudioSettingsManager.getInputDeviceId(ctx)
         val outputId = com.varcain.guitarrackcraft.engine.AudioSettingsManager.getOutputDeviceId(ctx)
         val bufSize = com.varcain.guitarrackcraft.engine.AudioSettingsManager.getBufferSize(ctx)
@@ -153,6 +166,7 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
             var latencySum = 0.0
             var sampleCount = 0
             while (true) {
+                _isEngineRunning.value = AudioEngine.isRunning()
                 if (_isEngineRunning.value) {
                     try {
                         _inputLevel.value = AudioEngine.getInputLevel()
@@ -197,11 +211,11 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
         android.util.Log.i("AudioLifecycle", "RackViewModel.startEngine(input=$inputDeviceId, output=$outputDeviceId, buf=$bufferFrames) (thread=${Thread.currentThread().name})")
         viewModelScope.launch {
             try {
-                val started = AudioEngine.start(
+                val started = withContext(Dispatchers.IO) { AudioEngine.start(
                     inputDeviceId = inputDeviceId,
                     outputDeviceId = outputDeviceId,
                     bufferFrames = bufferFrames
-                )
+                ) }
                 android.util.Log.i("AudioLifecycle", "RackViewModel.startEngine() result=$started")
                 _isEngineRunning.value = started
                 if (started) {
@@ -237,7 +251,9 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
     fun stopEngine() {
         android.util.Log.i("AudioLifecycle", "RackViewModel.stopEngine() -> native (thread=${Thread.currentThread().name})")
         stopRecording()
-        AudioEngine.stop()
+        WavPlayer.unload()
+        com.varcain.guitarrackcraft.engine.MusicService.stop(getApplication())
+        viewModelScope.launch(Dispatchers.IO) { AudioEngine.stop() }
         _isEngineRunning.value = false
     }
 
@@ -302,29 +318,7 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadWav(path: String, fileName: String? = null) {
-        viewModelScope.launch {
-            try {
-                if (!AudioEngine.isRunning()) {
-                    _errorMessage.value = "Start the engine first to load a WAV file"
-                    return@launch
-                }
-                val success = withContext(Dispatchers.IO) {
-                    WavPlayer.load(path)
-                }
-                if (success) {
-                    _wavLoaded.value = true
-                    _wavDurationSec.value = WavPlayer.getDurationSec()
-                    _wavPositionSec.value = 0.0
-                    _isWavPlaying.value = false
-                    _loadedFileName.value = fileName ?: path.substringAfterLast('/')
-                    _errorMessage.value = null
-                } else {
-                    _errorMessage.value = "Failed to load WAV file"
-                }
-            } catch (e: Exception) {
-                _errorMessage.value = "Failed to load WAV: ${e.message}"
-            }
-        }
+        WavPlayer.load(getApplication(), path, fileName ?: path.substringAfterLast('/'))
     }
 
     fun wavPlay() {
@@ -373,6 +367,7 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
 
     fun wavToggleRepeat() {
         _wavRepeat.value = !_wavRepeat.value
+        WavPlayer.repeat = _wavRepeat.value
     }
 
     fun wavToggleProcessEffects() {

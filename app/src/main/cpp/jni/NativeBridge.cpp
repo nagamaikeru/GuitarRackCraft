@@ -724,20 +724,60 @@ Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeGetParameter(JNIEnv* 
 // --- WAV real-time playback ---
 
 JNIEXPORT jboolean JNICALL
-Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeLoadWav(JNIEnv* env, jobject thiz, jstring path) {
-    if (!g_ctx->audioEngine) {
-        return JNI_FALSE;
+Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeBeginMusic(JNIEnv*, jobject, jlong token, jint rate, jlong frame, jdouble duration, jint device) {
+    return g_ctx && g_ctx->audioEngine && g_ctx->audioEngine->beginMusic(token,rate,frame,duration,device);
+}
+JNIEXPORT jint JNICALL
+Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeOfferMusic(JNIEnv* env, jobject, jlong token, jobject pcm, jint offset, jint count) {
+    auto* data=static_cast<const float*>(env->GetDirectBufferAddress(pcm));
+    if (!g_ctx || !g_ctx->audioEngine || !data || offset<0 || count<0 ||
+        (static_cast<int64_t>(offset)+count)*8 > env->GetDirectBufferCapacity(pcm)) return -1;
+    return g_ctx->audioEngine->offerMusic(token,data+2*offset,count);
+}
+JNIEXPORT void JNICALL
+Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeEndMusic(JNIEnv*,jobject,jlong token) {
+    if(g_ctx && g_ctx->audioEngine) g_ctx->audioEngine->endMusic(token);
+}
+JNIEXPORT jboolean JNICALL
+Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeMusicRoute(JNIEnv*,jobject,jint device) {
+    if (!g_ctx || !g_ctx->audioEngine) return JNI_FALSE;
+    if (device<0) { g_ctx->audioEngine->muteRoute(); return JNI_TRUE; }
+    return g_ctx->audioEngine->reopenRoute(device);
+}
+JNIEXPORT jintArray JNICALL
+Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeMusicStats(JNIEnv* env,jobject) {
+    jint v[4]{};
+    if(g_ctx && g_ctx->audioEngine) {
+        auto& e=*g_ctx->audioEngine;
+        v[0]=e.error(); v[1]=e.sourceBuffered(); v[2]=e.buffered(); v[3]=e.starvations();
     }
-    if (!path) {
-        return JNI_FALSE;
+    auto result=env->NewIntArray(4);
+    if(result) env->SetIntArrayRegion(result,0,4,v);
+    return result;
+}
+JNIEXPORT jboolean JNICALL
+Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeMusicEq(JNIEnv* env,jobject,jboolean enabled,jdouble pre,jdouble output,
+        jdoubleArray bands,jint irRate,jfloatArray left,jfloatArray right,jint rate) {
+    if (!g_ctx || !g_ctx->audioEngine || !bands || !left || !right) return JNI_FALSE;
+    guitarrackcraft::EqSpec spec;
+    spec.enabled=enabled; spec.preamp=pre; spec.output=output; spec.irRate=irRate;
+    auto n=env->GetArrayLength(bands);
+    if(n%5 || n>320) return JNI_FALSE;
+    std::vector<double> values(n);
+    if(n) env->GetDoubleArrayRegion(bands,0,n,values.data());
+    for(int i=0;i<n;i+=5) {
+        if (!(values[i]>=0 && values[i]<=2 && values[i+1]>=1 && values[i+1]<=3)) return JNI_FALSE;
+        spec.bands.push_back({static_cast<int>(values[i]),static_cast<int>(values[i+1]),
+                             values[i+2],values[i+3],values[i+4]});
     }
-    const char* pathStr = env->GetStringUTFChars(path, nullptr);
-    if (!pathStr) {
-        return JNI_FALSE;
+    jfloatArray channels[]={left,right};
+    for(int ch=0;ch<2;ch++) {
+        auto length=env->GetArrayLength(channels[ch]);
+        if(length>65536) return JNI_FALSE;
+        spec.ir[ch].resize(length);
+        if(length) env->GetFloatArrayRegion(channels[ch],0,length,spec.ir[ch].data());
     }
-    bool result = g_ctx->audioEngine->loadWav(std::string(pathStr));
-    env->ReleaseStringUTFChars(path, pathStr);
-    return result ? JNI_TRUE : JNI_FALSE;
+    return !env->ExceptionCheck() && g_ctx->audioEngine->setEq(std::move(spec),rate);
 }
 
 JNIEXPORT void JNICALL
@@ -759,17 +799,6 @@ Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeWavPause(JNIEnv* env,
     if (g_ctx->audioEngine) {
         g_ctx->audioEngine->wavPause();
     }
-}
-
-JNIEXPORT void JNICALL
-Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeWavSeek(JNIEnv* env, jobject thiz, jdouble positionSec) {
-    if (!g_ctx->audioEngine) {
-        return;
-    }
-    double sr = static_cast<double>(g_ctx->audioEngine->getSampleRate());
-    if (sr <= 0.0) return;
-    size_t frame = static_cast<size_t>(positionSec * sr + 0.5);
-    g_ctx->audioEngine->wavSeekToFrame(frame);
 }
 
 JNIEXPORT jdouble JNICALL
