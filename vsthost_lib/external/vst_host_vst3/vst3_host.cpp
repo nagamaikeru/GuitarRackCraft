@@ -2067,10 +2067,15 @@ static DWORD WINAPI audio_thread_proc(LPVOID arg)
             Sleep(1);
             continue;
         }
-        /* Cap latency: if the launcher produced >4 blocks we haven't consumed,
-         * fast-forward to leave 2 blocks of headroom (see vst_host.c). */
-        if (available > (uint64_t)blockFrames * 4) {
-            it = ih - (uint64_t)blockFrames * 2;
+        // Music playback: keep all queued input in FIFO order. Backpressure
+        // before consuming input prevents partial output and avoids timeline jumps.
+        if (!vstpoc_ring_has_space(
+                __atomic_load_n(&g_shm->audio_head, __ATOMIC_RELAXED),
+                __atomic_load_n(&g_shm->audio_tail, __ATOMIC_ACQUIRE),
+                (uint64_t)blockFrames)) {
+            ++stats_out_full;
+            Sleep(1);
+            continue;
         }
         for (int i = 0; i < blockFrames; i++) {
             uint64_t idx = (it + i) & (VSTPOC_AUDIO_RING_FRAMES - 1);
@@ -2096,12 +2101,9 @@ static DWORD WINAPI audio_thread_proc(LPVOID arg)
                 (unsigned long long)kBudgetUs);
         }
 
-        /* Push block to output ring (speaker). Consumer = launcher. Partial-push
-         * whatever fits and drop only the tail rather than the whole block. */
+        /* Output space was checked before process_block; the consumer only frees space. */
         uint64_t oh = __atomic_load_n(&g_shm->audio_head, __ATOMIC_RELAXED);
-        uint64_t ot = __atomic_load_n(&g_shm->audio_tail, __ATOMIC_ACQUIRE);
-        uint64_t space = (uint64_t)VSTPOC_AUDIO_RING_FRAMES - (oh - ot);
-        uint64_t push  = space < (uint64_t)blockFrames ? space : (uint64_t)blockFrames;
+        uint64_t push = (uint64_t)blockFrames;
         for (uint64_t i = 0; i < push; i++) {
             uint64_t idx = (oh + i) & (VSTPOC_AUDIO_RING_FRAMES - 1);
             g_shm->audio[idx * VSTPOC_CHANNELS + 0] = out_l[i];
@@ -2110,11 +2112,7 @@ static DWORD WINAPI audio_thread_proc(LPVOID arg)
         __atomic_store_n(&g_shm->audio_head, oh + push, __ATOMIC_RELEASE);
         if (g_shm) g_shm->guest_frames_produced += push;
         ++stats_blocks;
-        if (push < (uint64_t)blockFrames) {
-            ++stats_partial_pushes;
-            stats_dropped_frames += (uint64_t)blockFrames - push;
-        }
-        if (space < (uint64_t)blockFrames) { ++stats_out_full; Sleep(1); }
+        // No partial pushes or intentional frame drops in this loop.
 
         DWORD now = GetTickCount();
         if (now - stats_last_log >= 5000) {
