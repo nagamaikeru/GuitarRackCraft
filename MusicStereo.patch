@@ -1450,3 +1450,180 @@ index 8c14e7b..1475487 100644
              return "/data/data/" + pkg + "/cache/x11_focus_mode.txt";
          }();
          uint32_t v = 0;
+diff --git a/app/src/main/cpp/engine/AudioEngine.cpp b/app/src/main/cpp/engine/AudioEngine.cpp
+index 3d0b606..045a872 100644
+--- a/app/src/main/cpp/engine/AudioEngine.cpp
++++ b/app/src/main/cpp/engine/AudioEngine.cpp
+@@ -443,7 +443,11 @@ bool AudioEngine::createAudioStreams(float sampleRate) {
+         return false;
+     }
+     // Allow extra output buffering for Wine/FEX. The guest still processes 512-frame blocks.
+-    outputStream_->setBufferSizeInFrames(static_cast<int32_t>(callbackFrameCount_ * 2));
++    // Music prioritizes buffering headroom over interactive latency.
++    outputStream_->setBufferSizeInFrames(outputStream_->getBufferCapacityInFrames());
++    LOGI("Music output: rate=%d burst=%d callback=%u capacity=%d buffer=%d",
++         outputStream_->getSampleRate(), outputStream_->getFramesPerBurst(), callbackFrameCount_,
++         outputStream_->getBufferCapacityInFrames(), outputStream_->getBufferSizeInFrames());
+     int32_t bufferSize = std::max({outputStream_->getBufferCapacityInFrames(),
+                                    static_cast<int32_t>(callbackFrameCount_), 8192});
+     inputBuffer_.resize(bufferSize);
+diff --git a/tests/music/run.sh b/tests/music/run.sh
+index fd3a113..1dbf47f 100755
+--- a/tests/music/run.sh
++++ b/tests/music/run.sh
+@@ -25,3 +25,5 @@ ${CXX:-g++} -std=c++17 -Wall -Wextra -Werror -Itests/music/stubs -Iapp/src/main/
+ "$tmp/test_music" "$tmp"
+ ${CXX:-g++} -std=c++17 -pthread -Itests/music/stubs -Iapp/src/main/cpp tests/music/test_routing.cpp app/src/main/cpp/engine/AudioEngine.cpp app/src/main/cpp/engine/AudioRecorder.cpp app/src/main/cpp/plugin/PluginChain.cpp app/src/main/cpp/utils/WavIO.cpp -o "$tmp/test_routing"
+ "$tmp/test_routing" "$tmp"
++${CXX:-g++} -std=c++17 -Wall -Wextra -Werror -Ivsthost_lib/src/main/cpp tests/music/test_continuity.cpp -o "$tmp/test_continuity"
++"$tmp/test_continuity"
+diff --git a/tests/music/test_continuity.cpp b/tests/music/test_continuity.cpp
+new file mode 100644
+index 0000000..c10128e
+--- /dev/null
++++ b/tests/music/test_continuity.cpp
+@@ -0,0 +1,20 @@
++#include "vst/MusicContinuity.h"
++#include <cassert>
++#include <cmath>
++#include <algorithm>
++#include <iostream>
++int main() {
++    vsthost::MusicContinuity f;
++    float l[256], r[256];
++    auto fill = [&] { std::fill_n(l,256,0.75f); std::fill_n(r,256,-0.25f); };
++    fill(); f.process(l,r,256,true);
++    assert(l[0] > 0 && l[0] < .01f && r[0] < 0);
++    assert(l[127] == .75f && r[127] == -.25f);
++    f.process(l,r,32,false); assert(l[0] < .75f && l[0] > .74f);
++    assert(l[31] > 0 && r[31] < 0);
++    f.process(l,r,128,false); assert(l[95] == 0 && r[95] == 0);
++    f.process(l,r,256,false); assert(l[0] == 0 && r[255] == 0);
++    fill(); f.process(l,r,256,true); assert(l[0] < .01f && l[255] == .75f && r[255] == -.25f);
++    f.reset(); f.process(l,r,256,false); assert(l[0] == 0 && l[255] == 0);
++    std::cout << "Music continuity: stereo fade-in, fade-out, sustained silence, reset PASS\n";
++}
+diff --git a/vsthost_lib/src/main/cpp/vst/MusicContinuity.h b/vsthost_lib/src/main/cpp/vst/MusicContinuity.h
+new file mode 100644
+index 0000000..0d4118e
+--- /dev/null
++++ b/vsthost_lib/src/main/cpp/vst/MusicContinuity.h
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <cstdint>
++#include <algorithm>
++namespace vsthost {
++// A short, bounded transition into/out of silence, inspired by NNAGA's
++// WineFailClosedAudioState. No allocation, lock or dry-signal substitution.
++class MusicContinuity {
++public:
++    void reset() noexcept { *this = MusicContinuity{}; }
++    void process(float* left, float* right, uint32_t frames, bool valid) noexcept {
++        if (!left || !right || !frames) return;
++        if (valid != valid_) {
++            originL_ = lastL_; originR_ = lastR_;
++            elapsed_ = 0; valid_ = valid;
++        }
++        for (uint32_t i = 0; i < frames; ++i) {
++            const float targetL = valid ? left[i] : 0.0f;
++            const float targetR = valid ? right[i] : 0.0f;
++            if (elapsed_ < kRamp) ++elapsed_;
++            const float a = static_cast<float>(elapsed_) / kRamp;
++            left[i] = elapsed_ < kRamp ? originL_ * (1.0f - a) + targetL * a : targetL;
++            right[i] = elapsed_ < kRamp ? originR_ * (1.0f - a) + targetR * a : targetR;
++        }
++        lastL_ = left[frames - 1]; lastR_ = right[frames - 1];
++    }
++private:
++    static constexpr uint32_t kRamp = 128;
++    bool valid_ = false;
++    uint32_t elapsed_ = kRamp;
++    float originL_ = 0.0f, originR_ = 0.0f, lastL_ = 0.0f, lastR_ = 0.0f;
++};
++} // namespace vsthost
+diff --git a/vsthost_lib/src/main/cpp/vst/WineVstPlugin.cpp b/vsthost_lib/src/main/cpp/vst/WineVstPlugin.cpp
+index 0381240..e3ceb8d 100644
+--- a/vsthost_lib/src/main/cpp/vst/WineVstPlugin.cpp
++++ b/vsthost_lib/src/main/cpp/vst/WineVstPlugin.cpp
+@@ -132,6 +132,7 @@ WineVstPlugin::~WineVstPlugin() {
+ void WineVstPlugin::activate(float sampleRate, uint32_t bufferSize) {
+     if (active_.load()) return;
+     outputPrimed_ = false;
++    continuity_.reset();
+     underruns_.store(0, std::memory_order_relaxed);
+     sampleRate_ = sampleRate;
+     bufferSize_ = bufferSize ? bufferSize : 1024;
+@@ -319,7 +320,10 @@ void WineVstPlugin::process(const float* const* inputs,
+ 
+     // 1) push input into wine — interleave stereo into the reusable buffer.
+     if (interleaved_.size() < static_cast<size_t>(numFrames) * 2) {
+-        interleaved_.assign(static_cast<size_t>(numFrames) * 2, 0.0f);
++        continuity_.process(outputs[0], outputs[1], numFrames, false);
++        outputPrimed_ = false;
++        underruns_.fetch_add(1, std::memory_order_relaxed);
++        return;
+     }
+     const float* inL = inputs[0];
+     const float* inR = inputs[1] ? inputs[1] : inputs[0];   // mono → dup
+@@ -327,17 +331,23 @@ void WineVstPlugin::process(const float* const* inputs,
+         interleaved_[2 * i + 0] = inL ? inL[i] : 0.0f;
+         interleaved_[2 * i + 1] = inR ? inR[i] : 0.0f;
+     }
+-    const int32_t pushed = ring_->pushInput(interleaved_.data(), static_cast<int32_t>(numFrames));
++    const auto* shm = ring_->raw();
++    const uint64_t inHead = __atomic_load_n(&shm->audio_in_head, __ATOMIC_RELAXED);
++    const uint64_t inTail = __atomic_load_n(&shm->audio_in_tail, __ATOMIC_ACQUIRE);
++    const uint64_t used = inHead - inTail;
++    // Never append a partial block when the guest cannot keep up.
++    const int32_t pushed = used <= VSTPOC_AUDIO_RING_FRAMES &&
++        numFrames <= VSTPOC_AUDIO_RING_FRAMES - used
++        ? ring_->pushInput(interleaved_.data(), static_cast<int32_t>(numFrames)) : 0;
+     if (pushed != static_cast<int32_t>(numFrames)) underruns_.fetch_add(1, std::memory_order_relaxed);
+ 
+     // Music playback tolerates latency. Accumulate several processed blocks
+     // before pulling; on starvation re-prime instead of consuming fragments.
+-    const auto* shm = ring_->raw();
+     const uint64_t head = __atomic_load_n(&shm->audio_head, __ATOMIC_ACQUIRE);
+     const uint64_t tail = __atomic_load_n(&shm->audio_tail, __ATOMIC_RELAXED);
+     const uint64_t available = head - tail;
+     const uint64_t target = std::min<uint64_t>(VSTPOC_AUDIO_RING_FRAMES / 2,
+-                                               std::max<uint64_t>(3072, numFrames * 3ULL));
++                                               std::max<uint64_t>(8192, numFrames * 4ULL));
+     if (!outputPrimed_ && available >= target) outputPrimed_ = true;
+     int32_t pulled = 0;
+     if (outputPrimed_) {
+@@ -348,10 +358,9 @@ void WineVstPlugin::process(const float* const* inputs,
+             underruns_.fetch_add(1, std::memory_order_relaxed);
+         }
+     }
+-    for (int32_t i = pulled; i < static_cast<int32_t>(numFrames); ++i) {
+-        outputs[0][i] = 0.0f;
+-        if (outputs[1]) outputs[1][i] = 0.0f;
+-    }
++    const bool complete = pulled == static_cast<int32_t>(numFrames);
++    if (!complete) outputPrimed_ = false;
++    continuity_.process(outputs[0], outputs[1], numFrames, complete);
+ 
+ }
+ 
+diff --git a/vsthost_lib/src/main/cpp/vst/WineVstPlugin.h b/vsthost_lib/src/main/cpp/vst/WineVstPlugin.h
+index 1475487..6f6e184 100644
+--- a/vsthost_lib/src/main/cpp/vst/WineVstPlugin.h
++++ b/vsthost_lib/src/main/cpp/vst/WineVstPlugin.h
+@@ -3,6 +3,7 @@
+ 
+ #include "plugin/IPlugin.h"
+ #include "vst/VstFactory.h"
++#include "MusicContinuity.h"
+ #include "../ipc/SharedRing.h"
+ #include "../ipc/PickerChannel.h"
+ #include "../launcher/WineHostProcess.h"
+@@ -97,6 +98,7 @@ private:
+ 
+     std::atomic<int32_t> underruns_{0};
+     bool outputPrimed_ = false; // audio thread only while active
++    MusicContinuity continuity_;
+ };
+ 
+ } // namespace vsthost
