@@ -18,6 +18,13 @@
 
 #define VSTPOC_AUDIO_RING_FRAMES  16384   /* power of 2; ~340 ms at 48 kHz stereo */
 #define VSTPOC_PARAM_RING_MSGS     64     /* power of 2 */
+// Music playback: wait for a complete block rather than truncating audio.
+// Unsigned counters wrap naturally; reject an impossible occupancy.
+static inline int vstpoc_ring_has_space(uint64_t head, uint64_t tail, uint64_t frames) {
+    const uint64_t used = head - tail;
+    return used <= VSTPOC_AUDIO_RING_FRAMES &&
+           frames <= (uint64_t)VSTPOC_AUDIO_RING_FRAMES - used;
+}
 #define VSTPOC_CHANNELS            2
 #define VSTPOC_CACHELINE           64
 #define VSTPOC_MAX_PARAMS          128    /* bumped from 8 — Lecto and other deeper plugins expose 20+ params */
