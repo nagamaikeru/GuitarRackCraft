@@ -690,10 +690,9 @@ index 9901566..5679cdb 100644
  } // namespace guitarrackcraft
 diff --git a/app/src/main/cpp/engine/StereoPlayback.h b/app/src/main/cpp/engine/StereoPlayback.h
 new file mode 100644
-index 0000000..7df88fa
 --- /dev/null
 +++ b/app/src/main/cpp/engine/StereoPlayback.h
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,93 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include <algorithm>
@@ -703,28 +702,75 @@ index 0000000..7df88fa
 +#include <vector>
 +
 +namespace guitarrackcraft {
-+// Interpolate per frame and per channel; never interpolate across L/R.
++// Offline band-limited resampler: polyphase Blackman-windowed sinc.
++// Cutoff and support scale for downsampling to suppress aliasing.
++// The exact-rate path copies stereo unchanged; mono is duplicated.
 +inline bool makeStereoPlayback(const std::vector<float>& src, uint32_t channels,
 +                               uint32_t srcRate, uint32_t dstRate,
 +                               std::vector<float>& dst) {
 +    if ((channels != 1 && channels != 2) || !srcRate || !dstRate ||
++        srcRate > 768000 || dstRate > 768000 ||
 +        src.empty() || src.size() % channels != 0) return false;
 +    const size_t frames = src.size() / channels;
 +    const double count = static_cast<double>(frames) * dstRate / srcRate;
-+    // Bound memory use after resampling (100 million stereo samples).
 +    if (count < 0.5 || count > 50000000.0) return false;
 +    const size_t outFrames = static_cast<size_t>(std::llround(count));
-+    if (srcRate == dstRate && channels == 2) { dst = src; return true; }
-+    dst.resize(outFrames * 2);
-+    for (size_t i = 0; i < outFrames; ++i) {
-+        const double pos = static_cast<double>(i) * srcRate / dstRate;
-+        const size_t a = std::min(static_cast<size_t>(pos), frames - 1);
-+        const size_t b = std::min(a + 1, frames - 1);
-+        const float t = static_cast<float>(pos - static_cast<double>(a));
-+        for (size_t ch = 0; ch < 2; ++ch) {
-+            const size_t c = channels == 1 ? 0 : ch;
-+            dst[2*i+ch] = src[a*channels+c]*(1.0f-t) + src[b*channels+c]*t;
++    if (srcRate == dstRate) {
++        if (channels == 2) dst = src;
++        else {
++            dst.resize(frames * 2);
++            for (size_t i=0; i<frames; ++i) dst[2*i] = dst[2*i+1] = src[i];
 +        }
++        return true;
++    }
++    constexpr double pi = 3.14159265358979323846;
++    constexpr size_t phases = 1024;
++    const double ratio = std::min(1.0, double(dstRate) / srcRate);
++    const double cutoff = 0.94 * ratio;
++    const double support = 64.0 / ratio;
++    // The music engine uses 48 kHz. Bound allocations for unexpected callers.
++    if (support > 2048.0) return false;
++    const int radius = static_cast<int>(std::ceil(support));
++    const size_t taps = static_cast<size_t>(2 * radius);
++    std::vector<float> kernel((phases+1)*taps);
++    for (size_t p=0; p<=phases; ++p) {
++        const double frac = double(p)/phases;
++        double sum=0.0;
++        for (size_t k=0; k<taps; ++k) {
++            const double d = double(static_cast<int>(k)-radius+1) - frac;
++            double value=0.0;
++            if (std::abs(d)<support) {
++                const double x=pi*cutoff*d;
++                const double sinc=std::abs(x)<1e-12 ? 1.0 : std::sin(x)/x;
++                const double w=0.42+0.5*std::cos(pi*d/support)+0.08*std::cos(2*pi*d/support);
++                value=cutoff*sinc*w;
++            }
++            kernel[p*taps+k]=static_cast<float>(value);
++            sum+=value;
++        }
++        if (std::abs(sum)<1e-12) return false;
++        for (size_t k=0; k<taps; ++k) kernel[p*taps+k]=static_cast<float>(kernel[p*taps+k]/sum);
++    }
++    dst.resize(outFrames*2);
++    for (size_t i=0; i<outFrames; ++i) {
++        const uint64_t position=uint64_t(i)*srcRate;
++        const int64_t base=static_cast<int64_t>(position/dstRate);
++        const double phase=double(position%dstRate)*phases/dstRate;
++        const size_t p=std::min(static_cast<size_t>(phase),phases-1);
++        const double f=phase-p;
++        const float* a=kernel.data()+p*taps;
++        const float* b=a+taps;
++        double l=0.0,r=0.0,weightSum=0.0;
++        for (size_t k=0;k<taps;++k) {
++            const auto index=std::clamp<int64_t>(base-radius+1+static_cast<int64_t>(k),0,static_cast<int64_t>(frames)-1);
++            const double w=a[k]+f*(double(b[k])-a[k]);
++            const size_t j=static_cast<size_t>(index)*channels;
++            l+=w*src[j];
++            if (channels==2) r+=w*src[j+1];
++            weightSum+=w;
++        }
++        dst[2*i]=static_cast<float>(l/weightSum);
++        dst[2*i+1]=channels==2 ? static_cast<float>(r/weightSum) : dst[2*i];
 +    }
 +    return true;
 +}
@@ -1172,10 +1218,9 @@ index 0000000..f7efcd3
 +}; }
 diff --git a/tests/music/test_music.cpp b/tests/music/test_music.cpp
 new file mode 100644
-index 0000000..5d0c7e7
 --- /dev/null
 +++ b/tests/music/test_music.cpp
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,57 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#include "engine/StereoPlayback.h"
 +#include "utils/WavIO.h"
@@ -1214,6 +1259,23 @@ index 0000000..5d0c7e7
 +    assert((stereo==std::vector<float>{1,1,-1,-1}));
 +    assert(!makeStereoPlayback({1,2,3},2,48000,48000,stereo));
 +    assert(!makeStereoPlayback({1,2,3},3,48000,48000,stereo));
++    // 96 kHz input: left 1 kHz passband, right 30 kHz stopband.
++    // The right channel would alias to 18 kHz without a low-pass filter.
++    std::vector<float> tones(9600*2);
++    for (size_t i=0;i<9600;++i) {
++        tones[2*i]=std::sin(2*3.14159265358979323846*1000*i/96000);
++        tones[2*i+1]=std::sin(2*3.14159265358979323846*30000*i/96000);
++    }
++    assert(makeStereoPlayback(tones,2,96000,48000,stereo));
++    assert(stereo.size()==9600);
++    double eL=0,eR=0;
++    for (size_t i=200;i<4600;++i) {
++        eL+=double(stereo[2*i])*stereo[2*i];
++        eR+=double(stereo[2*i+1])*stereo[2*i+1];
++    }
++    assert(eL/4400>0.48 && eL/4400<0.52);
++    assert(eR/4400<1e-7); // at least 67 dB attenuation relative to sine power
++    std::cout << "96k -> 48k passband, anti-alias and L/R: PASS\n";
 +    std::cout << "Stereo separation, mono duplication, resampling, seek and EOF: PASS\n";
 +}
 diff --git a/tests/music/test_routing.cpp b/tests/music/test_routing.cpp
