@@ -135,7 +135,7 @@ jobs:
         run: ./build.sh stage
 
       - name: Build full debug APK
-        run: ./gradlew assembleFullDebug
+        run: ./gradlew assembleFullDebug testFullDebugUnitTest
 
       # Fails on Windows PE files packaged under lib/ as .so - what antivirus
       # engines flagged in the full APK.

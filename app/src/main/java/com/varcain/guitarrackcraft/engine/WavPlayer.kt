@@ -75,13 +75,16 @@ object WavPlayer {
             }
         }
     }
-    internal fun offer(token: Long,pcm: ByteBuffer,frames: Int) {
+    internal fun offer(token: Long,pcm: ByteBuffer,frames: Int, keepWaiting: ()->Boolean = { true }) {
         var off=0
         while(off<frames) {
             if(generation.get()!=token || Thread.currentThread().isInterrupted) throw CancellationException()
             val n=native.nativeOfferMusic(token,pcm,off,frames-off)
             if(n<0) error("Music render worker stopped")
-            if(n==0) Thread.sleep(3) else off+=n
+            if(n==0) {
+                if(!keepWaiting()) return
+                Thread.sleep(3)
+            } else off+=n
         }
     }
     @Synchronized internal fun beginLive(ctx: Context,rate: Int,device: Int): Long {
@@ -96,11 +99,21 @@ object WavPlayer {
         if(!positionSec.isFinite()) return
         submit(uri,track.value.name,positionSec.coerceAtLeast(0.0),wantPlay)
     }
-    fun play() { app?.let { MusicService.play(it) } }
+    @Synchronized fun restart() {
+        val uri=source ?: return
+        submit(uri,track.value.name,0.0,false)
+        play()
+    }
+    fun play() {
+        if(source==null) return
+        app?.let { MusicService.play(it) }
+    }
+    internal fun canPlay()=source!=null && track.value.error==null
     internal fun playWithFocus() {
-        if(!track.value.ready || live) return
+        if(!canPlay() || live) return
         if(finished()) { wantPlay=true; seek(0.0); return }
-        wantPlay=true; native.wavPlay()
+        wantPlay=true
+        if(track.value.ready) native.wavPlay()
     }
     fun pause() {
         wantPlay=false; native.wavPause()

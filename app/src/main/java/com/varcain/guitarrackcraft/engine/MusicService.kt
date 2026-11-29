@@ -28,7 +28,7 @@ class MusicService : Service() {
     private var recovering=false
     private var capture: LiveInput?=null
     private var captureUidPackage: String?=null
-    private var captureShizuku=false
+    private var captureGeneration=0L
     private var isForeground=false
     private var alive=true
     private var lastState=""
@@ -86,8 +86,8 @@ class MusicService : Service() {
     override fun onBind(intent: Intent?): IBinder?=null
     override fun onStartCommand(intent: Intent?,flags: Int,startId: Int): Int {
         val projecting=intent?.action==CAPTURE || capture!=null
-        foreground(projecting)
         try {
+            foreground(projecting)
             when(intent?.action) {
                 PLAY -> startFile()
                 PAUSE -> pauseFile()
@@ -101,9 +101,13 @@ class MusicService : Service() {
                     val mp=requireNotNull(getSystemService(MediaProjectionManager::class.java)
                         .getMediaProjection(Activity.RESULT_OK,grant))
                     val pkg=requireNotNull(intent.getStringExtra("pkg"))
-                    captureUidPackage=pkg; captureShizuku=intent.getBooleanExtra("shizuku",false)
-                    val live=LiveInput(this,mp,pkg,captureShizuku,{ msg -> main.post { status=msg; update() } },
-                        { reason -> status=reason; stopSelf() })
+                    captureUidPackage=pkg
+                    val version=++captureGeneration
+                    val live=try {
+                        LiveInput(this,mp,pkg,intent.getBooleanExtra("shizuku",false),
+                            { msg -> main.post { if(version==captureGeneration) { status=msg; update() } } },
+                            { reason -> if(version==captureGeneration) { status=reason; stopSelf() } })
+                    } catch(e: Exception) { mp.stop(); throw e }
                     capture=live; live.start(); status="Waiting for $pkg"
                 }
             }
@@ -112,11 +116,12 @@ class MusicService : Service() {
         return START_NOT_STICKY
     }
     private fun startFile() {
-        if(capture!=null || !WavPlayer.track.value.ready) return
-        val device=MusicRoutes.find(this,true)
-        if(device==null) { lostRoute(); WavPlayer.wantPlay=true; return }
+        if(capture!=null || !WavPlayer.canPlay()) return
         if(!haveFocus) haveFocus=audio.requestAudioFocus(focus)==AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         if(!haveFocus) { status="Audio focus unavailable"; WavPlayer.pauseNative(); return }
+        if(!WavPlayer.track.value.ready) { WavPlayer.playWithFocus(); return }
+        val device=MusicRoutes.find(this,true)
+        if(device==null) { lostRoute(); WavPlayer.wantPlay=true; return }
         if(!AudioEngine.isRunning() || waiting || device.id!=MusicRoutes.selectedId) {
             WavPlayer.wantPlay=true; waiting=true; tryRoute(); return
         }
@@ -134,6 +139,7 @@ class MusicService : Service() {
         if(!active) return
         routeGeneration.incrementAndGet()
         NativeEngine.getInstance().nativeMusicRoute(-1)
+        capture?.routeAvailable=false
         waiting=true; status="Waiting for the selected headphones"
         update()
     }
@@ -152,6 +158,7 @@ class MusicService : Service() {
                 }
                 if(ok) {
                     MusicRoutes.bind(d); waiting=false; status=""
+                    capture?.routeAvailable=true
                     if(capture==null && WavPlayer.wantPlay) startFile()
                     update()
                 }
@@ -193,7 +200,7 @@ class MusicService : Service() {
         val playing=!waiting && (WavPlayer.isPlaying() || capture!=null)
         if(playing && !wake.isHeld) wake.acquire()
         if(!playing && wake.isHeld) wake.release()
-        val key="${playing}|${status}|${WavPlayer.track.value.name}|${capture!=null}"
+        val key="$playing|${WavPlayer.wantPlay}|${status}|${WavPlayer.track.value.name}|${capture!=null}"
         val code=if(waiting) PlaybackState.STATE_BUFFERING else if(playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
         val actions=PlaybackState.ACTION_STOP or if(capture==null)
             (PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SEEK_TO) else 0L
@@ -228,6 +235,7 @@ class MusicService : Service() {
         routeGeneration.incrementAndGet()
         main.removeCallbacksAndMessages(null)
         audio.unregisterAudioDeviceCallback(changes); unregisterReceiver(noisy)
+        captureGeneration++
         capture?.close(); capture=null
         WavPlayer.pauseNative(); releaseFocus()
         if(wake.isHeld) wake.release()
@@ -253,7 +261,11 @@ class MusicService : Service() {
                 .putExtra("pkg",pkg).putExtra("shizuku",shizuku).putExtra("grant",grant))
         }
         fun stopCaptureForFile(c: Context) {
-            instance?.let { s -> if(s.capture!=null) { s.capture?.close(); s.capture=null; s.captureUidPackage=null; s.stopSelf() } }
+            instance?.let { s -> if(s.capture!=null) {
+                s.captureGeneration++
+                s.capture?.close(); s.capture=null; s.captureUidPackage=null
+                s.foreground(false); s.update()
+            } }
         }
     }
 }

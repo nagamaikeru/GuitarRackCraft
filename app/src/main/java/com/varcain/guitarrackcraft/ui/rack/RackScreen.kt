@@ -329,8 +329,8 @@ fun RackScreen(
     // Poll WAV position and handle repeat
     LaunchedEffect(wavLoaded) {
         while (wavLoaded) {
-            viewModel.updateWavPosition()
-            delay(200)
+            if (com.varcain.guitarrackcraft.MainActivity.rackVisible) viewModel.updateWavPosition()
+            delay(250)
         }
     }
     var showPresetSheet by rememberSaveable { mutableStateOf(false) }

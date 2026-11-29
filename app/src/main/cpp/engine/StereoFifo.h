@@ -16,7 +16,7 @@ template<uint32_t N> class StereoFifo {
 public:
     uint32_t available() const {
         const auto tail = tail_.load(std::memory_order_acquire);
-        return head_.load(std::memory_order_acquire) - tail;
+        return std::min(N, head_.load(std::memory_order_acquire) - tail);
     }
     uint32_t space() const { return N - available(); }
     void clear() { head_.store(0); tail_.store(0); } // Both endpoints must be quiescent.

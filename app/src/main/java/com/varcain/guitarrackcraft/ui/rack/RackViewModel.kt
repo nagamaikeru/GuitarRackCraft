@@ -21,6 +21,7 @@ package com.varcain.guitarrackcraft.ui.rack
 
 import android.app.Application
 import android.content.Context
+import com.varcain.guitarrackcraft.MainActivity
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.varcain.guitarrackcraft.engine.AudioEngine
@@ -167,7 +168,7 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
             var sampleCount = 0
             while (true) {
                 _isEngineRunning.value = AudioEngine.isRunning()
-                if (_isEngineRunning.value) {
+                if (_isEngineRunning.value && MainActivity.rackVisible) {
                     try {
                         _inputLevel.value = AudioEngine.getInputLevel()
                         _outputLevel.value = AudioEngine.getOutputLevel()
@@ -202,7 +203,7 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
                     latencySum = 0.0
                     sampleCount = 0
                 }
-                delay(50)
+                delay(if (MainActivity.rackVisible) 50 else 500)
             }
         }
     }
@@ -361,8 +362,7 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun wavRestart() {
-        wavSeek(0.0)
-        wavPlay()
+        WavPlayer.restart()
     }
 
     fun wavToggleRepeat() {

@@ -227,6 +227,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun prepareLv2AndInitEngine() {
+        if (EngineInitHelper.initialized) return
         extractLV2Assets()
         EngineInitHelper.initEngine(this) { extracted, total ->
             extractedCount = extracted
@@ -234,9 +235,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        // Music-only build: no microphone permission request.
+    override fun onStart() {
+        super.onStart()
+        rackVisible = true
+    }
+
+    companion object {
+        @Volatile var rackVisible = false
+            private set
     }
 
     override fun onPause() {
@@ -246,6 +252,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        rackVisible = false
         android.util.Log.i("AudioLifecycle", "MainActivity.onStop (isFinishing=$isFinishing)")
     }
 

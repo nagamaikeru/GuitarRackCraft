@@ -152,6 +152,7 @@ class MusicSettingsActivity : Activity() {
         val p=EqProfiles.load(this)
         label("Profile · "+(MusicRoutes.find(this)?.productName ?: "Default"))
         enabled=CheckBox(this).apply { text="Enable headphone correction"; isChecked=p.enabled }; content.addView(enabled)
+        label("If Virtuoso or another VST already corrects this headphone, disable this EQ. A binaural HRTF diffuse-field equalization setting is separate.")
         label("Correction target"); target=spinner(EqProfiles.targets); target.setSelection(EqProfiles.targets.indexOf(p.target).coerceAtLeast(0))
         label("PEQ · Equalizer APO syntax (Channel: L, R or ALL)")
         text=edit(p.text,"Filter 1: ON PK Fc 1000 Hz Gain 0 dB Q 1.0",5)

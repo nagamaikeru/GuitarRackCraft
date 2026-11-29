@@ -26,10 +26,11 @@ bool AudioEngine::start(float rate, int32_t, int32_t device, int32_t buffer) {
 }
 
 bool AudioEngine::openAt(int rate, int device) {
-    if (isRunning_ && sampleRate_ == rate && outputDeviceId_ == device) return true;
+    if (isRunning_ && chainRate_==rate && sampleRate_==rate && outputDeviceId_==device) return true;
     closeStreams();
     outputDeviceId_ = device;
     if (rate <= 0 || !createAudioStreams(rate)) { error_ = 2; return false; }
+    if (chainRate_ != rate && recorder_.isRecording()) recorder_.stopRecording();
     if (chainRate_ != rate) {
         if (!chain_.configureMusic(rate, kMusicBlock)) {
             chainRate_ = 0;
@@ -129,7 +130,7 @@ void AudioEngine::render() {
         const bool end=eof_.load();
         const uint32_t n=std::min(kMusicBlock,inputQueue_.available());
         if (!n && end) { renderedEnd_=true; break; }
-        if ((!playing_ && outputQueue_.available()>=target) || routeMuted_ || !n ||
+        if (routeMuted_ || !n ||
             (n<kMusicBlock && !end) || outputQueue_.available()>=target) {
             std::this_thread::sleep_for(playing_ ? 1ms : 5ms); continue;
         }
@@ -205,8 +206,10 @@ bool AudioEngine::reopenRoute(int device) {
     routeMuted_=true;
     // Close on the control thread. Leave both queues and the Wine chain alive.
     closeStreams();
+    while (readers_.load() != 0) std::this_thread::yield();
+    envelope_={}; primed_=false;
     bool ok=openAt(static_cast<int>(sampleRate_.load()),device);
-    if (ok) { envelope_={}; primed_=false; routeMuted_=false; }
+    if (ok && isRunning_) routeMuted_=false;
     return ok;
 }
 void AudioEngine::onErrorBeforeClose(oboe::AudioStream* s,oboe::Result error) {
@@ -255,12 +258,13 @@ AudioEngine::StreamInfo AudioEngine::getStreamInfo() const {
     return info;
 }
 double AudioEngine::getLatencyMs() const {
-    std::lock_guard lock(control_);
+    std::unique_lock lock(control_, std::try_to_lock);
+    if (!lock) return 0;
     return outputStream_ ? 1000.0*(outputStream_->getBufferSizeInFrames()+outputQueue_.available())/sampleRate_ : 0;
 }
 int32_t AudioEngine::getXRunCount() const {
-    std::lock_guard lock(control_);
-    if (!outputStream_) return 0;
+    std::unique_lock lock(control_, std::try_to_lock);
+    if (!lock || !outputStream_) return 0;
     auto v=outputStream_->getXRunCount();
     return v ? v.value() : 0;
 }

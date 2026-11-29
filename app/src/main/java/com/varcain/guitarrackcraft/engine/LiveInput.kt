@@ -23,6 +23,7 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
     private val sessions=Executors.newSingleThreadScheduledExecutor()
     private val main=Handler(Looper.getMainLooper())
     @Volatile private var ids=setOf<Int>()
+    @Volatile var routeAvailable=true
     @Volatile private var inspected=0L
     @Volatile private var api: IMusicSessions?=null
     private var args: Shizuku.UserServiceArgs?=null
@@ -95,6 +96,13 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
             var lastSignal=0L
             var wasWaiting=false
             while(on.get()) {
+                if(!routeAvailable) {
+                    if(streaming) NativeEngine.getInstance().wavPause()
+                    streaming=false
+                    releaseEffects()
+                    Thread.sleep(40)
+                    continue
+                }
                 pcm.clear()
                 val bytes=audio.read(pcm,pcm.capacity(),AudioRecord.READ_NON_BLOCKING)
                 check(bytes>=0 && bytes%8==0) { "Capture read failed ($bytes)" }
@@ -131,7 +139,9 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                 }
                 if(!streaming) {
                     if(!signal) continue
-                    val device=MusicRoutes.find(ctx,true) ?: error("Headphones unavailable")
+                    continueIfCancelled()
+                    if(!routeAvailable) continue
+                    val device=MusicRoutes.find(ctx,true) ?: continue
                     EqProfiles.apply(ctx,EqProfiles.load(ctx,device),audio.sampleRate)
                     token=WavPlayer.beginLive(ctx,audio.sampleRate,device.id)
                     MusicRoutes.bind(device)
@@ -140,7 +150,13 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     message("Processing $pkg · ${audio.sampleRate} Hz")
                 }
                 pcm.position(0)
-                WavPlayer.offer(token,pcm,frames)
+                val deadline=SystemClock.elapsedRealtime()+750
+                WavPlayer.offer(token,pcm,frames) {
+                    if(!routeAvailable) false else {
+                        check(SystemClock.elapsedRealtime()<deadline) { "Capture outran the render queue. Original audio restored" }
+                        true
+                    }
+                }
             }
         } catch(e: Exception) { if(on.get()) fail(e.message ?: "Playback capture ended") }
         finally {
