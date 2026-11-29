@@ -147,11 +147,11 @@ class RackViewModel(application: Application) : AndroidViewModel(application) {
 
         // Poll meters when engine is running
         viewModelScope.launch {
+            var previousXruns = -1
+            var diagnosticSeconds = 0
             var cpuSum = 0f
             var latencySum = 0.0
             var sampleCount = 0
-            var previousXruns = -1
-            var diagnosticSeconds = 0
             while (true) {
                 if (_isEngineRunning.value) {
                     try {
