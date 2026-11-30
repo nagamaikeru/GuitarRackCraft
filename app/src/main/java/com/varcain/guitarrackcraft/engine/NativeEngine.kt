@@ -426,8 +426,14 @@ class NativeEngine private constructor() {
     external fun nativeSetWavBypassChain(bypass: Boolean)
 
     // Kotlin-friendly wrapper methods
-    fun setChainBypass(bypass: Boolean) = nativeSetChainBypass(bypass)
-    fun setWavBypassChain(bypass: Boolean) = nativeSetWavBypassChain(bypass)
+    fun setChainBypass(bypass: Boolean) {
+        nativeSetChainBypass(bypass)
+        MusicDiagnostics.event("host_bypass","chain=$bypass")
+    }
+    fun setWavBypassChain(bypass: Boolean) {
+        nativeSetWavBypassChain(bypass)
+        MusicDiagnostics.event("host_bypass","wav=$bypass")
+    }
 
     fun startEngine(sampleRate: Float = 48000f, inputDeviceId: Int = 0, outputDeviceId: Int = 0, bufferFrames: Int = 0): Boolean {
         return nativeStartEngine(sampleRate, inputDeviceId, outputDeviceId, bufferFrames)
@@ -491,6 +497,7 @@ class NativeEngine private constructor() {
 
     fun setParameter(pluginIndex: Int, portIndex: Int, value: Float) {
         nativeSetParameter(pluginIndex, portIndex, value)
+        if(value.isFinite()) MusicDiagnostics.event("host_parameter","slot=$pluginIndex port=$portIndex value=$value")
     }
 
     fun getParameter(pluginIndex: Int, portIndex: Int): Float {
