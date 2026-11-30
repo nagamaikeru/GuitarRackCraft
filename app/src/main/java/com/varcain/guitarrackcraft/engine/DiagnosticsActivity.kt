@@ -45,6 +45,14 @@ class DiagnosticsActivity : Activity() {
                 appendLine("Starved frames ${n("starvedFrames")}  ·  VST errors ${n("vstErrors")}")
                 appendLine("Input ${o.optDouble("inputGainDb")} dB · clips ${n("inputClippedSamples")}")
                 appendLine("Output ${o.optDouble("outputGainDb")} dB · clips ${n("outputClippedSamples")}")
+                appendLine("Target ${o.optString("targetApp")} · ${o.optString("targetMode")}")
+                appendLine("Chain bypass ${n("chainBypass")} · WAV bypass ${n("wavBypassChain")} · plugins ${n("rackPluginCount")}")
+                appendLine("Processed blocks ${n("processedBlocks")} · bypass blocks ${n("bypassBlocks")}")
+                appendLine("Rendered frames ${n("renderedFrames")} · delivered frames ${n("deliveredFrames")}")
+                appendLine("Native playing ${n("nativePlaying")} · route muted ${n("nativeRouteMuted")}")
+                fun peak(key: String)=o.optLong(key,-1).let { v -> if(v<0) "unknown" else String.format(Locale.ROOT,"%.6f",v/1000000.0) }
+                appendLine("Peak pre-plugin ${peak("prePluginPeakMicro")} · post-plugin ${peak("postPluginPeakMicro")}")
+                appendLine("Peak delivered ${peak("deliveredPeakMicro")} · plugin difference ${peak("pluginDifferencePeakMicro")}")
                 appendLine("Capture ${o.optString("capture")}")
                 appendLine("MediaProjection ${o.optString("projection")}  ·  Shizuku ADB ${o.optBoolean("shizukuAdbAuthorized")}")
             }
@@ -67,6 +75,8 @@ class DiagnosticsActivity : Activity() {
         action("Start Diagnostic Recording") { MusicDiagnostics.start(); status.text="Recording started" }
         action("Stop Diagnostic Recording") { MusicDiagnostics.stop(); status.text="Recording stopped" }
         mark=action("Mark Noise Event") { MusicDiagnostics.event("marker","noise"); status.text="Noise event marked" }
+        action("Mark Original / Double Audio") { MusicDiagnostics.event("marker","original_or_double_audio"); status.text="Original/double audio marked" }
+        action("Mark Gain Has No Audible Effect") { MusicDiagnostics.event("marker","gain_no_audible_effect"); status.text="Gain issue marked" }
         action("Export Diagnostic Log") {
             startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("application/json").putExtra(Intent.EXTRA_TITLE,"GRC-diagnostics.json"),99)
