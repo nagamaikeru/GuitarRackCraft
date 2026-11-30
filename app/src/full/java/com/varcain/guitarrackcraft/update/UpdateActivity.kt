@@ -64,7 +64,7 @@ class UpdateActivity : Activity() {
     private fun button(label: String, action: () -> Unit) = Button(this).apply {
         text = label
         setOnClickListener { action() }
-        layout.addView(this)
+        this@UpdateActivity.layout.addView(this)
     }
     private fun controls() {
         check.isEnabled = transfer == null
