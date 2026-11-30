@@ -27,6 +27,7 @@ internal object MusicControls {
         gains.value=if(input) gains.value.copy(input=db) else gains.value.copy(output=db)
         prefs(ctx).edit().putFloat(if(input) "musicInputGain" else "musicOutputGain",db).apply()
         applyGains()
+        MusicDiagnostics.event("host_gain","stage=${if(input) "input" else "output"} dB=$db")
     }
     private fun applyGains() {
         if(EngineInitHelper.initialized)
