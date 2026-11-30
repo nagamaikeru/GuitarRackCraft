@@ -23,9 +23,33 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
     private val capture=Executors.newSingleThreadExecutor { r -> Thread(r,"Playback capture") }
     private val sessions=Executors.newSingleThreadScheduledExecutor()
     private val main=Handler(Looper.getMainLooper())
-    @Volatile private var ids=setOf<Int>()
+    private data class Sessions(val ids: Set<Int>, val inspected: Long)
+    private data class HeldEffect(val fx: DynamicsProcessing, val gains: FloatArray, val enabled: Boolean)
+    @Volatile private var observed=Sessions(emptySet(),0L)
     @Volatile var routeAvailable=true
-    @Volatile private var inspected=0L
+    @Volatile private var muteTicket=0L
+    @Volatile private var confirmedTicket=0L
+    @Volatile private var rejectedBroadcasts=0
+    @Volatile private var acceptedBroadcasts=0
+
+    // Parameter readback is not acoustic proof. The listener confirms silence
+    // while the processed output is still paused, for each new session.
+    fun confirmOriginalSilent(): Boolean {
+        val ticket=muteTicket
+        if(ticket==0L || !on.get() || !routeAvailable) return false
+        confirmedTicket=ticket
+        return true
+    }
+    fun reportOriginalAudible(): Boolean {
+        if(muteTicket==0L || !on.get()) return false
+        MusicDiagnostics.event("capture_mute","listener reported original audible")
+        fail("Original audio is still audible. Capture stopped and original restored.")
+        return true
+    }
+    private fun verifiedSessions(now: Long): Set<Int> {
+        val snapshot=observed
+        return if(privileged && now-snapshot.inspected>2500) emptySet() else snapshot.ids
+    }
     @Volatile private var api: IMusicSessions?=null
     private var args: Shizuku.UserServiceArgs?=null
     private var receiverRegistered=false
@@ -34,7 +58,12 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
         fail("Shizuku disconnected")
     }
     private val connection=object: ServiceConnection {
-        override fun onServiceConnected(name: ComponentName,binder: IBinder) { api=IMusicSessions.Stub.asInterface(binder) }
+        override fun onServiceConnected(name: ComponentName,binder: IBinder) {
+            if(on.get()) {
+                api=IMusicSessions.Stub.asInterface(binder)
+                MusicDiagnostics.event("capture_sessions","Shizuku inspector connected")
+            }
+        }
         override fun onServiceDisconnected(name: ComponentName) { fail("Session inspector disconnected") }
     }
     private val projectionEvents=object: MediaProjection.Callback() {
@@ -45,11 +74,18 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
     }
     private val sessionBroadcast=object: BroadcastReceiver() {
         override fun onReceive(context: Context,intent: Intent) {
+            if(!on.get()) return
             if(Build.VERSION.SDK_INT<34 || sentFromUid!=uid ||
-                intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME)!=pkg) return
+                intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME)!=pkg) {
+                rejectedBroadcasts++
+                return
+            }
             val sid=intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION,0)
-            if(sid<=0) return
-            ids=if(intent.action==AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION) ids+sid else ids-sid
+            if(sid<=0) { rejectedBroadcasts++; return }
+            val ids=observed.ids
+            observed=Sessions(if(intent.action==AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION) ids+sid else ids-sid,
+                SystemClock.elapsedRealtime())
+            acceptedBroadcasts++
         }
     }
 
@@ -70,7 +106,8 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                         fail("Shizuku permission lost"); return@scheduleWithFixedDelay
                     }
                     val service=api ?: return@scheduleWithFixedDelay
-                    ids=service.startedSessions(uid).toSet(); inspected=SystemClock.elapsedRealtime()
+                    val next=service.startedSessions(uid).toSet()
+                    if(on.get()) observed=Sessions(next,SystemClock.elapsedRealtime())
                 } catch(e: Exception) { fail(e.message ?: "Session inspection failed") }
             },0,600,java.util.concurrent.TimeUnit.MILLISECONDS)
         } else {
@@ -85,11 +122,41 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
     }
     private fun recordLoop() {
         var rec: AudioRecord?=null
-        val effects=mutableMapOf<Int,DynamicsProcessing>()
+        val effects=mutableMapOf<Int,HeldEffect>()
         var streaming=false
+        var muteSequence=0L
+        var muteAttachedAt=0L
+        var lastMuteCheck=0L
+        var confirmationStarted=0L
+        var lastWaitReason=""
         fun releaseEffects() {
-            for(e in effects.values) runCatching { e.release() }
+            muteTicket=0L; confirmedTicket=0L; confirmationStarted=0L
+            for(e in effects.values) {
+                runCatching {
+                    if(e.fx.hasControl()) {
+                        if(!e.enabled) e.fx.setEnabled(false)
+                        for(i in e.gains.indices) e.fx.setInputGainbyChannel(i,e.gains[i])
+                        e.fx.setEnabled(e.enabled)
+                    }
+                }.onFailure { if(on.get()) MusicDiagnostics.event("capture_mute","effect restore failed") }
+                runCatching { e.fx.release() }
+            }
+            if(effects.isNotEmpty() && on.get()) MusicDiagnostics.event("capture_mute","effect released")
             effects.clear()
+        }
+        fun verifyEffect(e: HeldEffect): Boolean =
+            e.fx.hasControl() && e.fx.enabled && e.fx.channelCount==e.gains.size &&
+                e.gains.indices.all { i ->
+                    val gain=e.fx.getInputGainByChannelIndex(i)
+                    gain.isFinite() && gain<=-100f
+                }
+        fun waitFor(reason: String,format: String) {
+            if(reason==lastWaitReason) return
+            lastWaitReason=reason
+            if(on.get()) {
+                MusicDiagnostics.capture("waiting: $reason · $format")
+                message("$reason · $format")
+            }
         }
         try {
             val probes=CaptureFormats.candidates.map { f ->
@@ -146,12 +213,34 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
             val raw=if(candidate.floating) pcm else ByteBuffer.allocateDirect(1024*frameBytes).order(ByteOrder.nativeOrder())
             var token=0L
             var lastSignal=0L
-            var wasWaiting=false
+            var reportAt=SystemClock.elapsedRealtime()
+            var windowFrames=0L
+            var windowZeroReads=0L
+            var windowSamples=0L
+            var windowSilent=0L
+            var windowNonFinite=0L
+            var windowPeak=0f
+            var windowSquares=0.0
+            fun reportWindow(now: Long) {
+                if(now-reportAt<1000) return
+                val snapshot=observed
+                val fresh=!privileged || now-snapshot.inspected<=2500
+                val rms=if(windowSamples>0) kotlin.math.sqrt(windowSquares/windowSamples) else 0.0
+                val silence=if(windowSamples>0) 100.0*windowSilent/windowSamples else 0.0
+                MusicDiagnostics.event("capture_pcm",
+                    "mode=${if(privileged) "shizuku" else "standard"} frames=$windowFrames zeroReads=$windowZeroReads peak=$windowPeak rms=$rms silentSamplesPct=$silence nonFinite=$windowNonFinite format=$captureFormat")
+                MusicDiagnostics.event("capture_sessions",
+                    "verifiedCount=${verifiedSessions(now).size} observedCount=${snapshot.ids.size} fresh=$fresh inspectorConnected=${api!=null} acceptedBroadcasts=$acceptedBroadcasts rejectedBroadcasts=$rejectedBroadcasts routeAvailable=$routeAvailable")
+                reportAt=now; windowFrames=0; windowZeroReads=0; windowSamples=0
+                windowSilent=0; windowNonFinite=0; windowPeak=0f; windowSquares=0.0
+            }
             while(on.get()) {
                 if(!routeAvailable) {
                     if(streaming) NativeEngine.getInstance().wavPause()
                     streaming=false
                     releaseEffects()
+                    reportWindow(SystemClock.elapsedRealtime())
+                    waitFor("Waiting for selected audio output",captureFormat)
                     Thread.sleep(40)
                     continue
                 }
@@ -161,38 +250,87 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     MusicDiagnostics.event("audio_record_read_error","code=$bytes frameBytes=$frameBytes")
                     error("Capture read failed ($bytes). Start internal audio again to authorize.")
                 }
-                if(bytes==0) { Thread.sleep(3); continue }
+                val now=SystemClock.elapsedRealtime()
+                if(bytes==0) {
+                    windowZeroReads++
+                    reportWindow(now)
+                    if(effects.isNotEmpty() && now-lastSignal>1800)
+                        error("No capture data after session attenuation. Original audio restored.")
+                    Thread.sleep(3); continue
+                }
                 val frames=bytes/frameBytes
                 if(!candidate.floating) CaptureFormats.toFloat32(raw,pcm,frames)
-                val now=SystemClock.elapsedRealtime()
-                val verified=if(privileged && now-inspected>2500) emptySet() else ids
+                val verified=verifiedSessions(now)
                 // A UID-filtered mix cannot identify which player owns individual samples.
                 val current=if(verified.size==1) verified else emptySet()
                 var signal=false
-                for(i in 0 until frames*2) if(kotlin.math.abs(pcm.getFloat(i*4))>0.000001f) { signal=true; break }
+                windowFrames+=frames.toLong()
+                for(i in 0 until frames*2) {
+                    val v=pcm.getFloat(i*4)
+                    if(!v.isFinite()) {
+                        windowNonFinite++
+                        // Do not propagate invalid values into plugins.
+                        pcm.putFloat(i*4,0f)
+                        continue
+                    }
+                    val a=kotlin.math.abs(v)
+                    windowSamples++
+                    windowPeak=maxOf(windowPeak,a)
+                    windowSquares+=v.toDouble()*v.toDouble()
+                    if(a>0.000001f) signal=true else windowSilent++
+                }
+                reportWindow(now)
                 if(signal) lastSignal=now
-                if(current!=effects.keys || effects.values.any { !it.hasControl() || !it.enabled }) {
-                    NativeEngine.getInstance().wavPause()
+                if(effects.values.any { !it.fx.hasControl() || !it.fx.enabled }) {
+                    MusicDiagnostics.event("capture_mute","effect control or enabled state lost")
+                    error("Original audio suppression lost. Capture stopped.")
+                }
+                if(current!=effects.keys) {
+                    if(streaming) NativeEngine.getInstance().wavPause()
                     streaming=false; releaseEffects()
-                    if(current.isNotEmpty() && signal) {
+                    if(current.isNotEmpty() && signal && routeAvailable) {
                         for(sid in current) {
                             val fx=DynamicsProcessing(1000,sid,null)
-                            effects[sid]=fx
-                            check(fx.hasControl()) { "Audio effect control is unavailable" }
-                            fx.setInputGainAllChannelsTo(-144f)
-                            check(fx.setEnabled(true)==AudioEffect.SUCCESS && fx.enabled) { "Unable to suppress the original session" }
+                            try {
+                                check(fx.hasControl()) { "Audio effect control is unavailable" }
+                                val channels=fx.channelCount
+                                check(channels in 1..32) { "Invalid mute effect channel count" }
+                                val held=HeldEffect(fx,FloatArray(channels) { fx.getInputGainByChannelIndex(it) },fx.enabled)
+                                effects[sid]=held
+                                fx.setInputGainAllChannelsTo(-200f)
+                                check(fx.setEnabled(true)==AudioEffect.SUCCESS && verifyEffect(held)) {
+                                    "Original audio suppression parameters were not accepted"
+                                }
+                                MusicDiagnostics.event("capture_mute","effect enabled; gain readback verified; channels=$channels; acoustic mute unverified")
+                            } catch(e: Exception) {
+                                if(sid !in effects) runCatching { fx.release() }
+                                throw e
+                            }
                         }
+                        muteAttachedAt=now; lastMuteCheck=now
                     }
                     continueIfCancelled()
                     if(effects.isNotEmpty()) continue // Discard the block captured before attenuation.
                 }
                 if(effects.isEmpty()) {
-                    if(!wasWaiting) {
-                        MusicDiagnostics.capture("waiting for permitted audio and one verified session · $captureFormat")
-                        message("Waiting for permitted audio and one verified player session · $captureFormat")
+                    val reason=when {
+                        privileged && api==null -> "Waiting for Shizuku session inspector"
+                        !signal && verified.isEmpty() -> "No permitted PCM signal and no verified player session"
+                        !signal -> "No permitted PCM signal from the selected app"
+                        verified.isEmpty() -> if(privileged) "PCM received; no verified player session" else
+                            "PCM received; no verified session notification. Restart source playback or use Shizuku."
+                        verified.size>1 -> "PCM received; multiple player sessions (${verified.size}); monitoring paused"
+                        else -> "Waiting for a controllable source session"
                     }
-                    wasWaiting=true
+                    waitFor(reason,captureFormat)
                     continue
+                }
+                if(now-lastMuteCheck>=500) {
+                    lastMuteCheck=now
+                    if(!effects.values.all(::verifyEffect)) {
+                        MusicDiagnostics.event("capture_mute","effect gain readback failed")
+                        error("Original audio suppression parameters changed. Capture stopped.")
+                    }
                 }
                 if(!signal && now-lastSignal>1800) {
                     fail("No signal after session attenuation. Original audio restored")
@@ -202,20 +340,48 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     if(!signal) continue
                     continueIfCancelled()
                     if(!routeAvailable) continue
+                    if(now-muteAttachedAt<300) continue
+                    if(muteTicket==0L) {
+                        muteTicket=++muteSequence
+                        confirmationStarted=now
+                        MusicDiagnostics.event("capture_mute","awaiting listener verification; processed output paused")
+                        waitFor("Check original audio: if silent, tap Confirm original is silent. Otherwise tap Original still audible.",captureFormat)
+                    }
+                    if(confirmedTicket!=muteTicket) {
+                        if(now-confirmationStarted>30000)
+                            error("Original audio verification timed out. Original audio restored.")
+                        continue
+                    }
+                    if(!effects.values.all(::verifyEffect))
+                        error("Original audio suppression parameters changed. Capture stopped.")
+                    if(verifiedSessions(now)!=effects.keys) continue
                     val device=MusicRoutes.find(ctx,true) ?: continue
                     EqProfiles.apply(ctx,EqProfiles.load(ctx,device),audio.sampleRate)
                     token=WavPlayer.beginLive(ctx,audio.sampleRate,device.id)
+                    continueIfCancelled()
+                    if(!routeAvailable || verifiedSessions(SystemClock.elapsedRealtime())!=effects.keys) {
+                        NativeEngine.getInstance().wavPause()
+                        releaseEffects()
+                        continue
+                    }
                     MusicRoutes.bind(device)
                     NativeEngine.getInstance().wavPlay()
-                    streaming=true; wasWaiting=false
-                    MusicDiagnostics.source(if(privileged) "Shizuku playback capture" else "Playback capture",0,captureFormat)
+                    streaming=true; lastWaitReason=""
+                    MusicDiagnostics.event("capture_mute","listener confirmed original silent; monitoring started")
+                    MusicDiagnostics.source(if(privileged) "Shizuku playback capture" else "Playback capture",audio.sampleRate,captureFormat)
                     MusicDiagnostics.capture("processing $captureFormat")
                     message("Processing · $captureFormat")
+                }
+                continueIfCancelled()
+                if(!routeAvailable || verifiedSessions(SystemClock.elapsedRealtime())!=effects.keys) {
+                    NativeEngine.getInstance().wavPause()
+                    streaming=false; releaseEffects()
+                    continue
                 }
                 pcm.position(0)
                 val deadline=SystemClock.elapsedRealtime()+750
                 WavPlayer.offer(token,pcm,frames) {
-                    if(!routeAvailable) false else {
+                    if(!on.get() || !routeAvailable || verifiedSessions(SystemClock.elapsedRealtime())!=effects.keys) false else {
                         if(SystemClock.elapsedRealtime()>=deadline) {
                             NativeEngine.getInstance().nativeCaptureOverrun()
                             MusicDiagnostics.event("capture_overrun","producer exceeded wait budget")
