@@ -125,7 +125,7 @@ class MusicSettingsActivity : Activity() {
         }
         content.addView(speaker)
         if(mode==0) { button("Open audio file") { pick("audio","audio/*") }; return }
-        label("Android captures permitted media from the selected app. Monitoring waits for a controllable source session.")
+        label("Android captures permitted media from the selected app. Start source playback after starting capture. When prompted, check whether original audio becomes silent before confirming. Processed audio stays paused until confirmation.")
         apps=spinner(emptyList())
         background {
             val list=packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0)
@@ -153,6 +153,7 @@ class MusicSettingsActivity : Activity() {
             requestedPackage=packages.getOrNull(apps.selectedItemPosition).orEmpty()
             if(requestedPackage.isBlank()) { report("Select an app"); return@button }
             requestedShizuku=mode==2
+            MusicDiagnostics.target(requestedPackage,requestedShizuku)
             if(requestedShizuku && !LiveInput.shizukuReady()) { report("Shizuku ADB access is required for this mode"); return@button }
             val format=formats.selectedItemPosition.coerceAtLeast(0)
             val edit=prefs.edit().putString("package",requestedPackage).putInt("capturePreferredFormat",format)
@@ -161,6 +162,12 @@ class MusicSettingsActivity : Activity() {
             if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)
                 requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO),31)
             else consent()
+        }
+        button("Confirm original is silent") {
+            report(if(MusicService.confirmOriginalSilent()) "Confirmation received. Checking capture and session again." else "Start capture and wait for the original audio check first.")
+        }
+        button("Original still audible") {
+            report(if(MusicService.reportOriginalAudible()) "Stopping capture and restoring original audio." else "No active original audio check.")
         }
         button("Stop capture and restore original audio") { MusicService.stop(this) }
     }
