@@ -98,6 +98,7 @@ class MusicService : Service() {
                 STOP -> stopSelf()
                 CAPTURE -> {
                     check(Build.VERSION.SDK_INT>=29)
+                    captureGeneration++
                     capture?.close(); capture=null; WavPlayer.unload(); releaseFocus()
                     val d=MusicRoutes.find(this) ?: error("Connect headphones or enable speaker output")
                     MusicRoutes.bind(d)
@@ -268,6 +269,8 @@ class MusicService : Service() {
         fun play(c: Context) { c.startForegroundService(Intent(c,MusicService::class.java).setAction(PLAY)) }
         fun userPaused(c: Context) { instance?.let { s -> s.main.post { if(s.capture==null) s.pauseFile() } } }
         fun stop(c: Context) { c.stopService(Intent(c,MusicService::class.java)) }
+        fun confirmOriginalSilent(): Boolean = instance?.capture?.confirmOriginalSilent() ?: false
+        fun reportOriginalAudible(): Boolean = instance?.capture?.reportOriginalAudible() ?: false
         fun capture(c: Context,pkg: String,shizuku: Boolean,grant: Intent) {
             c.startForegroundService(Intent(c,MusicService::class.java).setAction(CAPTURE)
                 .putExtra("pkg",pkg).putExtra("shizuku",shizuku).putExtra("grant",grant))
