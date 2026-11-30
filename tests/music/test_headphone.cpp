@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "engine/HeadphoneEq.h"
+#include "engine/MusicGain.h"
 #include "engine/StereoFifo.h"
 #include <cassert>
 #include <iostream>
 using namespace guitarrackcraft;
 int main() {
+    SmoothGain gain;
+    gain.retarget(0.5f,10);
+    for(int i=1;i<=10;i++) assert(std::abs(gain.next()-(1.0f-i*0.05f))<1e-6f);
+    gain.retarget(0.5f,10);
+    assert(gain.next()==0.5f);
     StereoFifo<8> fifo;
     float s[20], read[20];
     for(int i=0;i<20;i++) s[i]=i;

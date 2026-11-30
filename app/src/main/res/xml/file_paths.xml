@@ -18,5 +18,6 @@
   along with Guitar RackCraft. If not, see <https://www.gnu.org/licenses/>.
 -->
 <paths>
+    <cache-path name="diagnostics" path="diagnostics/" />
     <files-path name="recordings" path="recordings/" />
 </paths>

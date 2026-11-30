@@ -267,6 +267,11 @@ fun RackScreen(
 
     val isEngineRunning by viewModel.isEngineRunning.collectAsState()
     val latencyMs by viewModel.latencyMs.collectAsState()
+    var showMusicGain by rememberSaveable { mutableStateOf(false) }
+    if(showMusicGain) MusicGainDialog(
+        onDismiss={ showMusicGain=false },
+        resetClipping={ viewModel.resetClipping() }
+    )
     val inputLevel by viewModel.inputLevel.collectAsState()
     val outputLevel by viewModel.outputLevel.collectAsState()
     val cpuLoad by viewModel.cpuLoad.collectAsState()
@@ -412,6 +417,7 @@ fun RackScreen(
                                         label = "In",
                                         level = inputLevel,
                                         clipping = inputClipping,
+                                        onGainTap = { showMusicGain=true },
                                         onClippingTap = { viewModel.resetClipping() }
                                     )
                                 }
@@ -425,6 +431,7 @@ fun RackScreen(
                                         label = "Out",
                                         level = outputLevel,
                                         clipping = outputClipping,
+                                        onGainTap = { showMusicGain=true },
                                         onClippingTap = { viewModel.resetClipping() }
                                     )
                                 }
@@ -516,6 +523,17 @@ fun RackScreen(
                                 expanded = showOverflowMenu,
                                 onDismissRequest = { showOverflowMenu = false }
                             ) {
+                                DropdownMenuItem(
+                                    text = { Text("Playback gain") },
+                                    onClick = { showOverflowMenu=false; showMusicGain=true }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Diagnostics") },
+                                    onClick = {
+                                        showOverflowMenu=false
+                                        context.startActivity(Intent(context, com.varcain.guitarrackcraft.engine.DiagnosticsActivity::class.java))
+                                    }
+                                )
                                 DropdownMenuItem(
                                     text = { Text("Music input & headphone EQ") },
                                     onClick = {
@@ -1084,9 +1102,12 @@ private fun VuMeter(
     label: String,
     level: Float,
     clipping: Boolean,
+    onGainTap: () -> Unit,
     onClippingTap: () -> Unit
 ) {
     val barHeight = 6.dp
+    val db=if(level>0 && level.isFinite()) 20*kotlin.math.log10(level) else -60f
+    val fill=((db+60)/60).coerceIn(0f,1f)
     val trackColor = MaterialTheme.colorScheme.surfaceVariant
     val green = Color(0xFF4CAF50)
     val yellow = Color(0xFFFFC107)
@@ -1100,7 +1121,9 @@ private fun VuMeter(
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
-                text = label,
+                text = "$label ${peakDbfs(level)}",
+                modifier = Modifier.clickable(onClick=onGainTap),
+                maxLines = 1,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1114,7 +1137,7 @@ private fun VuMeter(
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
-                        .fillMaxWidth(level.coerceIn(0f, 1f))
+                        .fillMaxWidth(fill)
                         .background(
                             brush = Brush.horizontalGradient(
                                 colors = listOf(green, yellow, red),

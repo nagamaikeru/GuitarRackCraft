@@ -49,7 +49,7 @@ class MusicSettingsActivity : Activity() {
         super.onCreate(saved); title="Music Stereo"
         val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
         val tabs=LinearLayout(this)
-        listOf("Audio input","Headphone EQ").forEachIndexed { i,label ->
+        listOf("Audio input","Headphone EQ","Stability").forEachIndexed { i,label ->
             tabs.addView(Button(this).apply { setText(label); setOnClickListener { show(i) } },
                 LinearLayout.LayoutParams(0,-2,1f))
         }
@@ -58,6 +58,9 @@ class MusicSettingsActivity : Activity() {
             orientation=LinearLayout.VERTICAL; val p=(16*resources.displayMetrics.density).toInt(); setPadding(p,0,p,p)
         }
         scroll.addView(content); root.addView(scroll); setContentView(root)
+        requestedPackage=saved?.getString("requestedPackage").orEmpty()
+        requestedShizuku=saved?.getBoolean("requestedShizuku") ?: false
+        pickKind=saved?.getString("pickKind").orEmpty()
         show(saved?.getInt("tab") ?: 0)
         runCatching { Shizuku.addRequestPermissionResultListener(resultListener) }
         io.execute {
@@ -65,7 +68,11 @@ class MusicSettingsActivity : Activity() {
             if(savedZip!=null) runCatching { archive=AutoEqArchive(this,Uri.parse(savedZip)) }
         }
     }
-    override fun onSaveInstanceState(out: Bundle) { super.onSaveInstanceState(out); out.putInt("tab",tab) }
+    override fun onSaveInstanceState(out: Bundle) {
+        super.onSaveInstanceState(out)
+        out.putInt("tab",tab); out.putString("requestedPackage",requestedPackage)
+        out.putBoolean("requestedShizuku",requestedShizuku); out.putString("pickKind",pickKind)
+    }
     override fun onStart() { super.onStart(); main.post(timer) }
     override fun onStop() { main.removeCallbacks(timer); super.onStop() }
     override fun onDestroy() {
@@ -86,7 +93,11 @@ class MusicSettingsActivity : Activity() {
     private fun show(next: Int) {
         tab=next; content.removeAllViews()
         status=label(""); state=label("")
-        if(tab==0) inputPage() else eqPage()
+        when(tab) {
+            0 -> inputPage()
+            1 -> eqPage()
+            else -> stabilityPage()
+        }
         updateState()
     }
 
@@ -128,6 +139,9 @@ class MusicSettingsActivity : Activity() {
                 }
             }
         }
+        label("Preferred capture format")
+        val formats=spinner(CaptureFormats.candidates.map { it.label })
+        formats.setSelection(prefs.getInt("capturePreferredFormat",0).coerceIn(0,CaptureFormats.candidates.lastIndex))
         if(mode==2) button("Grant Shizuku session access") {
             runCatching {
                 check(Shizuku.pingBinder()) { "Start Shizuku with wireless debugging" }
@@ -140,12 +154,40 @@ class MusicSettingsActivity : Activity() {
             if(requestedPackage.isBlank()) { report("Select an app"); return@button }
             requestedShizuku=mode==2
             if(requestedShizuku && !LiveInput.shizukuReady()) { report("Shizuku ADB access is required for this mode"); return@button }
-            prefs.edit().putString("package",requestedPackage).apply()
+            val format=formats.selectedItemPosition.coerceAtLeast(0)
+            val edit=prefs.edit().putString("package",requestedPackage).putInt("capturePreferredFormat",format)
+            if(format!=prefs.getInt("capturePreferredFormat",0)) edit.remove("captureRetryFormat")
+            edit.apply()
             if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)
                 requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO),31)
             else consent()
         }
         button("Stop capture and restore original audio") { MusicService.stop(this) }
+    }
+
+    private fun stabilityPage() {
+        label("Changes apply the next time a file or capture session opens.")
+        for(live in listOf(false,true)) {
+            label(if(live) "System Audio · live" else "Audio File")
+            val modes=MusicControls.Mode.entries
+            val active=MusicControls.buffer(this,live)
+            val custom=MusicControls.custom(this,live)
+            val choice=spinner(modes.map { it.label })
+            choice.setSelection(active.mode.ordinal)
+            label("Custom prefetch")
+            val times=MusicControls.prefetchOptions(live)
+            val prefetch=spinner(times.map { "$it ms" })
+            prefetch.setSelection(times.indexOf(custom.millis).coerceAtLeast(0))
+            label("Custom Android output buffer")
+            val frames=spinner(MusicControls.sizeOptions.map { "$it frames" })
+            frames.setSelection(MusicControls.sizeOptions.indexOf(custom.frames).coerceAtLeast(0))
+            button(if(live) "Save live stability" else "Save file stability") {
+                MusicControls.save(this,live,modes[choice.selectedItemPosition],
+                    times[prefetch.selectedItemPosition],MusicControls.sizeOptions[frames.selectedItemPosition])
+                val saved=MusicControls.buffer(this,live)
+                report("${saved.mode.label} · ${saved.millis} ms prefetch · ${saved.frames} output frames requested")
+            }
+        }
     }
 
     private fun eqPage() {
@@ -161,7 +203,7 @@ class MusicSettingsActivity : Activity() {
             val count=text.text.lineSequence().count { it.trimStart().startsWith("Filter",true) }
             if(count<64) text.append("\nFilter ${count+1}: ON PK Fc 1000 Hz Gain 0 dB Q 1.0")
         }
-        output=edit(p.gain.toString(),"Output gain (dB)"); label("Output gain in dB")
+        output=edit(p.gain.toString(),"Headphone EQ trim (dB)"); label("Headphone EQ trim in dB")
         button("Import Equalizer APO / AutoEq TXT") { pick("apo","*/*") }
         button("Select FIR WAV") { pick("fir","audio/*") }
         button("Remove FIR") { ir=""; report("FIR cleared") }
@@ -251,7 +293,10 @@ class MusicSettingsActivity : Activity() {
     }
     override fun onActivityResult(code: Int,result: Int,data: Intent?) {
         super.onActivityResult(code,result,data)
-        if(result!=RESULT_OK || data==null) return
+        if(result!=RESULT_OK || data==null) {
+            if(code==42) MusicDiagnostics.projection("consent cancelled")
+            return
+        }
         if(code==42) { MusicService.capture(this,requestedPackage,requestedShizuku,data); return }
         val uri=data.data ?: return
         runCatching { contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION) }

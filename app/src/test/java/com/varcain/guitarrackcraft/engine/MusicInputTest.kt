@@ -8,6 +8,20 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class MusicInputTest {
+    @Test fun captureRotationAlignmentAndPcm16Channels() {
+        assertEquals(listOf(2,3,0,1),CaptureFormats.order(2))
+        assertFalse(CaptureFormats.aligned(-2,8))
+        assertFalse(CaptureFormats.aligned(510,4))
+        assertTrue(CaptureFormats.aligned(512,4))
+        val raw=ByteBuffer.allocate(8).order(ByteOrder.nativeOrder())
+        raw.putShort(32767).putShort(-32768).putShort(8192).putShort(-16384)
+        val floats=ByteBuffer.allocate(16).order(ByteOrder.nativeOrder())
+        CaptureFormats.toFloat32(raw,floats,2)
+        assertArrayEquals(floatArrayOf(32767f/32768,-1f,0.25f,-0.5f),
+            FloatArray(4){ floats.getFloat(it*4) },0f)
+        assertEquals(-13.0f,MusicControls.gainValue(-13.2f),0f)
+    }
+
     @Test fun waveHeaderLeavesPcmUnreadAtItsOwnRate() {
         val b=ByteBuffer.allocate(52).order(ByteOrder.LITTLE_ENDIAN)
         b.put("RIFF".toByteArray()).putInt(44).put("WAVEfmt ".toByteArray()).putInt(16)

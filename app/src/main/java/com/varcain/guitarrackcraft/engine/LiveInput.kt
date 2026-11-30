@@ -16,7 +16,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class LiveInput(private val ctx: Context, private val projection: MediaProjection,
-                         private val pkg: String, private val privileged: Boolean,
+                         private val pkg: String, private val privileged: Boolean, private val preferredFormat: Int,
                          private val message: (String)->Unit, private val terminated: (String)->Unit) {
     private val uid=ctx.packageManager.getApplicationInfo(pkg,0).uid
     private val on=AtomicBoolean(true)
@@ -29,13 +29,19 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
     @Volatile private var api: IMusicSessions?=null
     private var args: Shizuku.UserServiceArgs?=null
     private var receiverRegistered=false
-    private val dead=Shizuku.OnBinderDeadListener { fail("Shizuku disconnected") }
+    private val dead=Shizuku.OnBinderDeadListener {
+        MusicDiagnostics.event("shizuku","binder disconnected")
+        fail("Shizuku disconnected")
+    }
     private val connection=object: ServiceConnection {
         override fun onServiceConnected(name: ComponentName,binder: IBinder) { api=IMusicSessions.Stub.asInterface(binder) }
         override fun onServiceDisconnected(name: ComponentName) { fail("Session inspector disconnected") }
     }
     private val projectionEvents=object: MediaProjection.Callback() {
-        override fun onStop() { fail("Android ended playback capture") }
+        override fun onStop() {
+            MusicDiagnostics.projection("revoked")
+            fail("Android ended playback capture. Start again to authorize.")
+        }
     }
     private val sessionBroadcast=object: BroadcastReceiver() {
         override fun onReceive(context: Context,intent: Intent) {
@@ -59,7 +65,10 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
             Shizuku.bindUserService(requireNotNull(args),connection)
             sessions.scheduleWithFixedDelay({
                 try {
-                    if(!shizukuReady()) { fail("Shizuku permission lost"); return@scheduleWithFixedDelay }
+                    if(!shizukuReady()) {
+                        MusicDiagnostics.event("shizuku","authorization unavailable")
+                        fail("Shizuku permission lost"); return@scheduleWithFixedDelay
+                    }
                     val service=api ?: return@scheduleWithFixedDelay
                     ids=service.startedSessions(uid).toSet(); inspected=SystemClock.elapsedRealtime()
                 } catch(e: Exception) { fail(e.message ?: "Session inspection failed") }
@@ -83,48 +92,58 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
             effects.clear()
         }
         try {
-            // AudioPolicy.createAudioRecordSink uses getMinBufferSize internally.
-            // An unspecified sample rate is not valid for that query.
-            // Probe supported PCM parameters before registering a capture policy;
-            // do not register multiple policies against one consent token.
-            val candidates=listOf(
-                48000 to AudioFormat.ENCODING_PCM_FLOAT,
-                44100 to AudioFormat.ENCODING_PCM_FLOAT,
-                48000 to AudioFormat.ENCODING_PCM_16BIT,
-                44100 to AudioFormat.ENCODING_PCM_16BIT
-            )
-            val probes=candidates.map { (rate,encoding) ->
-                val frameBytes=if(encoding==AudioFormat.ENCODING_PCM_FLOAT) 8 else 4
-                val min=AudioRecord.getMinBufferSize(rate,AudioFormat.CHANNEL_IN_STEREO,encoding)
-                Log.i("MusicCapture","Probe rate=$rate encoding=$encoding minBytes=$min frameBytes=$frameBytes")
-                Triple(rate,encoding,min)
+            val probes=CaptureFormats.candidates.map { f ->
+                val minimum=AudioRecord.getMinBufferSize(f.rate,AudioFormat.CHANNEL_IN_STEREO,f.encoding)
+                val detail="probe ${f.label} minBytes=$minimum"
+                Log.i("MusicCapture",detail)
+                MusicDiagnostics.event("capture_probe",detail)
+                minimum
             }
-            val (requestedRate,encoding,minBytes)=probes.firstOrNull { (_,enc,min) ->
-                val frameBytes=if(enc==AudioFormat.ENCODING_PCM_FLOAT) 8 else 4
-                min>0 && min%frameBytes==0
-            } ?: error("No supported stereo capture format: ${probes.joinToString()}")
-            val floating=encoding==AudioFormat.ENCODING_PCM_FLOAT
-            val frameBytes=if(floating) 8 else 4
+            val supported=CaptureFormats.order(preferredFormat).filter { i ->
+                CaptureFormats.aligned(probes[i],CaptureFormats.candidates[i].frameBytes)
+            }
+            val selected=supported.firstOrNull() ?: error("No supported stereo AudioRecord format")
+            val candidate=CaptureFormats.candidates[selected]
             val format=AudioFormat.Builder().setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
-                .setSampleRate(requestedRate).setEncoding(encoding).build()
+                .setSampleRate(candidate.rate).setEncoding(candidate.encoding).build()
             continueIfCancelled()
             val config=AudioPlaybackCaptureConfiguration.Builder(projection).addMatchingUid(uid)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA).addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()
-            val audio=AudioRecord.Builder().setAudioFormat(format).setAudioPlaybackCaptureConfig(config)
-                .setBufferSizeInBytes(minBytes).build()
-            rec=audio
-            check(audio.state==AudioRecord.STATE_INITIALIZED && audio.channelCount==2 &&
-                audio.audioFormat==encoding && audio.sampleRate==requestedRate) {
-                "Unexpected capture format: state=${audio.state} channels=${audio.channelCount} rate=${audio.sampleRate} encoding=${audio.audioFormat}"
+            // AudioRecord.Builder may register an AudioPolicy before throwing. Only a returned
+            // record has a public release handle. Stop this projection before requesting consent
+            // again, and keep each new projection to one policy registration attempt.
+            var phase="build"
+            val audio=try {
+                AudioRecord.Builder().setAudioFormat(format).setAudioPlaybackCaptureConfig(config)
+                    .setBufferSizeInBytes(probes[selected]).build().also { opened ->
+                        rec=opened
+                        phase="format"
+                        check(opened.state==AudioRecord.STATE_INITIALIZED && opened.channelCount==2 &&
+                            opened.audioFormat==candidate.encoding && opened.sampleRate==candidate.rate)
+                        phase="start"
+                        opened.startRecording()
+                        check(opened.recordingState==AudioRecord.RECORDSTATE_RECORDING)
+                    }
+            } catch(e: Exception) {
+                val detail="${candidate.label} $phase ${e.javaClass.simpleName}"
+                Log.e("MusicCapture","Capture initialization $detail",e)
+                MusicDiagnostics.event("audio_record_init_error",detail)
+                val next=supported.getOrNull(1)
+                if(next!=null && e !is SecurityException && on.get())
+                    ctx.getSharedPreferences("music",0).edit().putInt("captureRetryFormat",next).apply()
+                val instruction=if(next!=null && e !is SecurityException)
+                    "Start internal audio again to authorize ${CaptureFormats.candidates[next].label}."
+                    else "Start internal audio again to request Android permission."
+                error("AudioRecord failed during $phase for ${candidate.label}. $instruction")
             }
-            audio.startRecording()
-            check(audio.recordingState==AudioRecord.RECORDSTATE_RECORDING) { "AudioRecord failed to start" }
-            val captureFormat="${audio.sampleRate} Hz · ${if(floating) "Float32" else "PCM16 → Float32"}"
-            Log.i("MusicCapture","Capture started: $captureFormat, bufferFrames=${audio.bufferSizeInFrames}, package=$pkg")
+            val captureFormat=candidate.label+if(candidate.floating) "" else " → Float32"
+            Log.i("MusicCapture","Capture ready: $captureFormat, bufferFrames=${audio.bufferSizeInFrames}")
+            MusicDiagnostics.capture("ready $captureFormat")
             message("Capture ready · $captureFormat")
+            val frameBytes=candidate.frameBytes
             val pcm=ByteBuffer.allocateDirect(8192).order(ByteOrder.nativeOrder())
-            val raw=if(floating) pcm else ByteBuffer.allocateDirect(1024*frameBytes).order(ByteOrder.nativeOrder())
+            val raw=if(candidate.floating) pcm else ByteBuffer.allocateDirect(1024*frameBytes).order(ByteOrder.nativeOrder())
             var token=0L
             var lastSignal=0L
             var wasWaiting=false
@@ -138,16 +157,17 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                 }
                 raw.clear()
                 val bytes=audio.read(raw,raw.capacity(),AudioRecord.READ_NON_BLOCKING)
-                check(bytes>=0 && bytes%frameBytes==0) { "Capture read failed ($bytes, frame size $frameBytes)" }
+                if(bytes<0 || bytes%frameBytes!=0) {
+                    MusicDiagnostics.event("audio_record_read_error","code=$bytes frameBytes=$frameBytes")
+                    error("Capture read failed ($bytes). Start internal audio again to authorize.")
+                }
                 if(bytes==0) { Thread.sleep(3); continue }
                 val frames=bytes/frameBytes
-                if(!floating) {
-                    pcm.clear()
-                    // Preserve interleaved L/R order and the original PCM16 values exactly.
-                    for(i in 0 until frames*2) pcm.putFloat(i*4,raw.getShort(i*2).toFloat()/32768.0f)
-                }
+                if(!candidate.floating) CaptureFormats.toFloat32(raw,pcm,frames)
                 val now=SystemClock.elapsedRealtime()
-                val current=if(privileged && now-inspected>2500) emptySet() else ids
+                val verified=if(privileged && now-inspected>2500) emptySet() else ids
+                // A UID-filtered mix cannot identify which player owns individual samples.
+                val current=if(verified.size==1) verified else emptySet()
                 var signal=false
                 for(i in 0 until frames*2) if(kotlin.math.abs(pcm.getFloat(i*4))>0.000001f) { signal=true; break }
                 if(signal) lastSignal=now
@@ -167,7 +187,10 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     if(effects.isNotEmpty()) continue // Discard the block captured before attenuation.
                 }
                 if(effects.isEmpty()) {
-                    if(!wasWaiting) message("Waiting for permitted audio and a verified player session · $captureFormat")
+                    if(!wasWaiting) {
+                        MusicDiagnostics.capture("waiting for permitted audio and one verified session · $captureFormat")
+                        message("Waiting for permitted audio and one verified player session · $captureFormat")
+                    }
                     wasWaiting=true
                     continue
                 }
@@ -185,27 +208,38 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     MusicRoutes.bind(device)
                     NativeEngine.getInstance().wavPlay()
                     streaming=true; wasWaiting=false
-                    message("Processing $pkg · $captureFormat")
+                    MusicDiagnostics.source(if(privileged) "Shizuku playback capture" else "Playback capture",0,captureFormat)
+                    MusicDiagnostics.capture("processing $captureFormat")
+                    message("Processing · $captureFormat")
                 }
                 pcm.position(0)
                 val deadline=SystemClock.elapsedRealtime()+750
                 WavPlayer.offer(token,pcm,frames) {
                     if(!routeAvailable) false else {
-                        check(SystemClock.elapsedRealtime()<deadline) { "Capture outran the render queue. Original audio restored" }
+                        if(SystemClock.elapsedRealtime()>=deadline) {
+                            NativeEngine.getInstance().nativeCaptureOverrun()
+                            MusicDiagnostics.event("capture_overrun","producer exceeded wait budget")
+                            error("Capture outran the render queue. Original audio restored")
+                        }
                         true
                     }
                 }
             }
         } catch(e: Exception) {
             if(on.get()) {
-                Log.e("MusicCapture","Playback capture failed for $pkg",e)
+                Log.e("MusicCapture","Playback capture failed",e)
+                MusicDiagnostics.capture("failed ${e.javaClass.simpleName}")
                 fail(e.message ?: "Playback capture ended")
             }
         }
         finally {
             if(streaming && WavPlayer.live) NativeEngine.getInstance().wavPause()
             releaseEffects()
-            runCatching { rec?.stop() }; rec?.release()
+            runCatching { rec?.stop() }
+            runCatching { rec?.release() }
+            // Also unregisters projection-owned policy on the framework side when build()
+            // failed before returning a record. close() may be called independently.
+            runCatching { projection.stop() }
         }
     }
     private fun continueIfCancelled() { if(!on.get()) throw InterruptedException() }
@@ -221,7 +255,10 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
             Shizuku.removeBinderDeadListener(dead)
             args?.let { runCatching { Shizuku.unbindUserService(it,connection,true) } }
         }
-        projection.unregisterCallback(projectionEvents); projection.stop()
+        projection.unregisterCallback(projectionEvents)
+        runCatching { projection.stop() }
+        MusicDiagnostics.projection("inactive")
+        MusicDiagnostics.capture("inactive")
     }
     companion object {
         fun shizukuReady()=runCatching { Shizuku.pingBinder() && Shizuku.getUid()==2000 &&

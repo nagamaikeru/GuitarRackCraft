@@ -29,6 +29,7 @@ internal object AudioFileDecoder {
                 val start=(seconds*pcm.rate).roundToLong().coerceIn(0,wav.frames)
                 input.skipFully(start*pcm.stride)
                 sink.checkActive()
+                MusicDiagnostics.source("WAV",pcm.rate,if(pcm.floating) "Float32" else "PCM${pcm.bits} → Float32")
                 sink.begin(pcm.rate,start,wav.frames.toDouble()/pcm.rate)
                 val raw=ByteArray(CHUNK*pcm.stride)
                 val view=ByteBuffer.wrap(raw)
@@ -52,6 +53,15 @@ internal object AudioFileDecoder {
                 .getString(MediaFormat.KEY_MIME)?.startsWith("audio/")==true } ?: error("No audio track")
             val input=ex.getTrackFormat(track)
             val mime=requireNotNull(input.getString(MediaFormat.KEY_MIME))
+            val sourceFormat=when(mime) {
+                "audio/mpeg" -> "MP3"
+                "audio/flac" -> "FLAC"
+                "audio/mp4a-latm", "audio/aac" -> "AAC"
+                "audio/opus" -> "Opus"
+                "audio/vorbis" -> "Vorbis"
+                else -> "other audio"
+            }
+            val sourceRate=if(input.containsKey(MediaFormat.KEY_SAMPLE_RATE)) input.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 0
             val duration=if(input.containsKey(MediaFormat.KEY_DURATION)) input.getLong(MediaFormat.KEY_DURATION)/1e6 else 0.0
             val requestedUs=(seconds.coerceAtLeast(0.0)*1e6).roundToLong()
             ex.selectTrack(track)
@@ -99,6 +109,7 @@ internal object AudioFileDecoder {
                     try {
                         val p=requireNotNull(actual)
                         if(!begun) {
+                            MusicDiagnostics.source(sourceFormat,sourceRate,if(p.floating) "Float32" else "PCM${p.bits} → Float32")
                             sink.begin(p.rate,(requestedUs*p.rate/1e6).roundToLong(),duration); begun=true
                         }
                         if(info.size>0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG==0) {

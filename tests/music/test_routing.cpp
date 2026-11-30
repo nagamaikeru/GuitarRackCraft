@@ -34,7 +34,11 @@ int main() {
         for(unsigned i=0;e.buffered()<2000 && i<2000;i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         assert(e.buffered()==2000);
         float out[512]{};
-        e.wavPlay(); e.onAudioReady(oboe::mockStream,out,256);
+        e.wavPlay();
+        for(int i=0;e.getWavPositionSec()==0 && i<2000;i++) {
+            e.onAudioReady(oboe::mockStream,out,256);
+            if(e.getWavPositionSec()==0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         assert(out[510]==.25f && out[511]==0);
         const auto position=e.getWavPositionSec(); auto configs=g->configurations;
         e.muteRoute();
@@ -46,6 +50,30 @@ int main() {
         for(int i=0;i<5;i++) e.onAudioReady(oboe::mockStream,out,256);
         assert(!e.isWavPlaying() && e.getWavPositionSec()==2000.0/rate);
     }
+    // Keep the incomplete callback in the FIFO through an underrun and refill,
+    // with no change in source position until another whole callback can play.
+    assert(e.beginMusic(20,48000,0,1,7,20,4096));
+    e.setWavBypassChain(true);
+    std::array<float,2048> input{};
+    for(size_t i=0;i<input.size()/2;i++) { input[2*i]=0.75f; input[2*i+1]=-0.5f; }
+    assert(e.offerMusic(20,input.data(),1024)==1024);
+    for(int i=0;e.buffered()<1024 && i<2000;i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    assert(e.buffered()==1024);
+    e.wavPlay();
+    std::array<float,800> pcm{};
+    e.onAudioReady(oboe::mockStream,pcm.data(),400);
+    e.onAudioReady(oboe::mockStream,pcm.data(),400);
+    e.onAudioReady(oboe::mockStream,pcm.data(),400);
+    assert(e.getWavPositionSec()==800.0/48000 && e.buffered()==224);
+    assert(e.diagnostics()[17]==1 && e.starvations()==400);
+    assert(e.offerMusic(20,input.data(),1024)==1024);
+    for(int i=0;e.buffered()<1248 && i<2000;i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    e.setMusicGains(0,12);
+    e.onAudioReady(oboe::mockStream,pcm.data(),400);
+    assert(e.getWavPositionSec()==1200.0/48000 && pcm[798]==1 && pcm[799]==-1);
+    assert(!e.isInputClipping() && e.isOutputClipping());
+    e.resetDiagnostics();
+    assert(e.starvations()==0 && !e.isOutputClipping());
     oboe::forcedRate=48000;
     assert(!e.beginMusic(9,44100,0,1,7)); assert(e.error()==2);
     e.stop();

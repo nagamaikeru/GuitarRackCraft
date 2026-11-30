@@ -36,9 +36,13 @@ class MusicService : Service() {
 
     private val changes=object: AudioDeviceCallback() {
         override fun onAudioDevicesRemoved(devices: Array<AudioDeviceInfo>) {
+            devices.filter { MusicRoutes.isPrivate(it) }.forEach { MusicDiagnostics.route("device disconnected",it) }
             if(devices.any { it.id==MusicRoutes.selectedId }) lostRoute()
         }
-        override fun onAudioDevicesAdded(devices: Array<AudioDeviceInfo>) { if(waiting) tryRoute() }
+        override fun onAudioDevicesAdded(devices: Array<AudioDeviceInfo>) {
+            devices.filter { MusicRoutes.isPrivate(it) }.forEach { MusicDiagnostics.route("device connected",it) }
+            if(waiting) tryRoute()
+        }
     }
     private val noisy=object: BroadcastReceiver() {
         override fun onReceive(ctx: Context,intent: Intent) { lostRoute() }
@@ -97,14 +101,20 @@ class MusicService : Service() {
                     capture?.close(); capture=null; WavPlayer.unload(); releaseFocus()
                     val d=MusicRoutes.find(this) ?: error("Connect headphones or enable speaker output")
                     MusicRoutes.bind(d)
+                    MusicDiagnostics.route("capture output selected",d)
                     val grant=requireNotNull(intent.getParcelableExtra<Intent>("grant"))
                     val mp=requireNotNull(getSystemService(MediaProjectionManager::class.java)
                         .getMediaProjection(Activity.RESULT_OK,grant))
                     val pkg=requireNotNull(intent.getStringExtra("pkg"))
                     captureUidPackage=pkg
                     val version=++captureGeneration
+                    val prefs=getSharedPreferences("music",0)
+                    val format=prefs.getInt("captureRetryFormat",prefs.getInt("capturePreferredFormat",0))
+                    prefs.edit().remove("captureRetryFormat").apply()
+                    MusicDiagnostics.projection("authorized")
+                    MusicDiagnostics.source(if(intent.getBooleanExtra("shizuku",false)) "Shizuku playback capture" else "Playback capture",0,"negotiating")
                     val live=try {
-                        LiveInput(this,mp,pkg,intent.getBooleanExtra("shizuku",false),
+                        LiveInput(this,mp,pkg,intent.getBooleanExtra("shizuku",false),format,
                             { msg -> main.post { if(version==captureGeneration) { status=msg; update() } } },
                             { reason -> if(version==captureGeneration) { status=reason; stopSelf() } })
                     } catch(e: Exception) { mp.stop(); throw e }
@@ -141,6 +151,7 @@ class MusicService : Service() {
         NativeEngine.getInstance().nativeMusicRoute(-1)
         capture?.routeAvailable=false
         waiting=true; status="Waiting for the selected headphones"
+        MusicDiagnostics.route("output lost")
         update()
     }
     private fun tryRoute() {
@@ -158,6 +169,7 @@ class MusicService : Service() {
                 }
                 if(ok) {
                     MusicRoutes.bind(d); waiting=false; status=""
+                    MusicDiagnostics.route("output reopened",d)
                     capture?.routeAvailable=true
                     if(capture==null && WavPlayer.wantPlay) startFile()
                     update()

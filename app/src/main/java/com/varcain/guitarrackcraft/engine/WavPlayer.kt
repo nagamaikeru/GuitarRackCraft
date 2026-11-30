@@ -27,7 +27,10 @@ object WavPlayer {
     @Volatile private var readyToken=-1L
     @Volatile private var eofToken=-1L
 
-    internal fun attach(ctx: Context) { app=ctx.applicationContext }
+    internal fun attach(ctx: Context) {
+        app=ctx.applicationContext
+        MusicControls.restoreGains(ctx)
+    }
     @Synchronized fun load(ctx: Context,path: String,name: String) {
         attach(ctx)
         MusicService.stopCaptureForFile(ctx)
@@ -53,11 +56,14 @@ object WavPlayer {
                         checkActive()
                         val device=MusicRoutes.find(ctx) ?: error("Connect headphones or enable the speaker in Music settings")
                         EqProfiles.apply(ctx,EqProfiles.load(ctx,device),rate)
-                        check(native.nativeBeginMusic(token,rate,startFrame,duration,device.id)) {
+                        val buffering=MusicControls.buffer(ctx,false)
+                        check(native.nativeBeginMusic(token,rate,startFrame,duration,device.id,
+                            buffering.millis,buffering.frames,false)) {
                             if(native.nativeMusicStats()[0]==4) "EQ filter does not match $rate Hz"
                             else "Unable to open $rate Hz stereo on ${device.productName} or configure the VST" }
                         checkActive()
                         MusicRoutes.bind(device)
+                        MusicDiagnostics.route("file output selected",device)
                         readyToken=token; track.value=Track(name,true)
                         if(wantPlay) native.wavPlay()
                     }
@@ -71,7 +77,7 @@ object WavPlayer {
             } catch(_: InterruptedException) {
                 Thread.currentThread().interrupt()
             } catch(e: Exception) {
-                if(generation.get()==token) { wantPlay=false; native.wavPause(); track.value=Track(name,error=e.message ?: "Audio decode failed"); Log.e("MusicDecode",name,e) }
+                if(generation.get()==token) { MusicDiagnostics.event("decode_error",e.javaClass.simpleName); wantPlay=false; native.wavPause(); track.value=Track(name,error=e.message ?: "Audio decode failed"); Log.e("MusicDecode",name,e) }
             }
         }
     }
@@ -90,7 +96,8 @@ object WavPlayer {
     @Synchronized internal fun beginLive(ctx: Context,rate: Int,device: Int): Long {
         attach(ctx); val id=generation.incrementAndGet(); task?.cancel(true); source=null
         wantPlay=false; readyToken=-1; track.value=Track()
-        check(native.nativeBeginMusic(id,rate,0,0.0,device)) { "Capture or EQ format unavailable at $rate Hz" }
+        val buffering=MusicControls.buffer(ctx,true)
+        check(native.nativeBeginMusic(id,rate,0,0.0,device,buffering.millis,buffering.frames,true)) { "Capture or EQ format unavailable at $rate Hz" }
         live=true
         return id
     }

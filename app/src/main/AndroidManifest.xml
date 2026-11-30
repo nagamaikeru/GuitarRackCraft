@@ -68,6 +68,7 @@
                 <data android:scheme="guitarrackcraft" android:host="tone3000select" />
             </intent-filter>
         </activity>
+        <activity android:name=".engine.DiagnosticsActivity" android:exported="false" />
         <activity android:name=".engine.MusicSettingsActivity" android:exported="false" />
         <service android:name=".engine.MusicService" android:exported="false"
             android:foregroundServiceType="mediaPlayback|mediaProjection" />

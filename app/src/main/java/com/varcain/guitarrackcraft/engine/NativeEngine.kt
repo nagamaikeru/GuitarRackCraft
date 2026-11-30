@@ -404,10 +404,14 @@ class NativeEngine private constructor() {
 
     // --- WAV real-time playback ---
 
-    external fun nativeBeginMusic(token: Long, rate: Int, startFrame: Long, duration: Double, device: Int): Boolean
+    external fun nativeBeginMusic(token: Long, rate: Int, startFrame: Long, duration: Double, device: Int, prefetchMs: Int, outputFrames: Int, live: Boolean): Boolean
     external fun nativeOfferMusic(token: Long, pcm: java.nio.ByteBuffer, offset: Int, frames: Int): Int
     external fun nativeEndMusic(token: Long)
     external fun nativeMusicRoute(device: Int): Boolean
+    external fun nativeMusicGains(input: Float, output: Float)
+    external fun nativeMusicDiagnostics(): LongArray
+    external fun nativeResetMusicDiagnostics()
+    external fun nativeCaptureOverrun()
     external fun nativeMusicStats(): IntArray
     external fun nativeMusicEq(enabled: Boolean, pre: Double, output: Double, bands: DoubleArray,
                                irRate: Int, left: FloatArray, right: FloatArray, rate: Int): Boolean

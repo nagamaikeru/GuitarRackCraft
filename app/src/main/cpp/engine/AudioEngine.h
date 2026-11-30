@@ -30,6 +30,10 @@
 #include "plugin/PluginChain.h"
 #include "AudioRecorder.h"
 #include "StereoFifo.h"
+#include "MusicGain.h"
+#include "MusicTelemetry.h"
+#include <array>
+#include <chrono>
 #include "HeadphoneEq.h"
 #include <thread>
 
@@ -120,12 +124,12 @@ public:
     int32_t getXRunCount() const;
 
     /**
-     * True if input has clipped (peak >= 0.99).
+     * True if input has clipped (peak above full scale).
      */
     bool isInputClipping() const;
 
     /**
-     * True if output has clipped (peak >= 0.99).
+     * True if output has clipped (peak above full scale).
      */
     bool isOutputClipping() const;
 
@@ -146,7 +150,7 @@ public:
      */
     AudioRecorder& getRecorder() { return recorder_; }
 
-    bool beginMusic(int64_t token, int rate, int64_t startFrame, double duration, int device);
+    bool beginMusic(int64_t token, int rate, int64_t startFrame, double duration, int device, int prefetchMs=100, int outputFrames=2048, bool live=false);
     int offerMusic(int64_t token, const float* stereo, uint32_t frames);
     void endMusic(int64_t token);
     void unloadWav();
@@ -162,7 +166,11 @@ public:
     int error() const { return error_.load(); }
     uint32_t buffered() const { return outputQueue_.available(); }
     uint32_t sourceBuffered() const { return inputQueue_.available(); }
-    uint32_t starvations() const { return starvedFrames_.load(); }
+    uint64_t starvations() const { return telemetry_.starved.load(); }
+    void setMusicGains(float inputDb, float outputDb);
+    std::array<int64_t,32> diagnostics() const;
+    void resetDiagnostics();
+    void noteCaptureOverrun() { telemetry_.overrun.fetch_add(1, std::memory_order_relaxed); }
 
     // Oboe AudioStreamCallback implementation
     oboe::DataCallbackResult onAudioReady(
@@ -186,14 +194,25 @@ private:
     std::atomic<bool> inputClipping_{false}, outputClipping_{false};
     std::atomic<bool> routeMuted_{false}, serving_{false}, workerOn_{false};
     std::atomic<unsigned> readers_{0};
-    StereoFifo<32768> inputQueue_;
-    StereoFifo<16384> outputQueue_;
+    static constexpr uint32_t kQueueCapacity = 524288;
+    StereoFifo<kQueueCapacity> inputQueue_, outputQueue_;
+    uint32_t sourceLimit_ = 32768;
+    uint32_t primeTarget_ = 2048, renderTarget_ = 8192;
+    int outputBufferRequest_ = 2048;
+    std::atomic<int> streamRate_{0}, hardwareRate_{0}, androidCapacity_{0}, androidBuffer_{0}, vstRate_{0};
+    std::atomic<uint32_t> warmupFrames_{2048};
+    std::atomic<float> inputGain_{1}, outputGain_{1};
+    SmoothGain inRamp_, outRamp_;
+    MusicTelemetry telemetry_;
+    std::atomic<int> xRunBaseline_{0};
+    std::chrono::steady_clock::time_point lastCallback_{};
+    int32_t lastCallbackFrames_=0;
+    bool startedOutput_=false;
     OutputEnvelope envelope_;
     std::thread worker_;
     std::atomic<bool> playing_{false}, loaded_{false}, eof_{false}, renderedEnd_{false};
     std::atomic<int64_t> position_{0};
     std::atomic<double> duration_{0};
-    std::atomic<uint32_t> starvedFrames_{0};
     std::atomic<int> error_{0};
     int64_t token_ = 0;
     int chainRate_ = 0;

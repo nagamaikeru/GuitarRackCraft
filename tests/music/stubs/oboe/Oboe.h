@@ -56,6 +56,7 @@ public:
     AudioStreamBuilder* setUsage(Usage) { return this; }
     AudioStreamBuilder* setCallback(AudioStreamCallback*) { return this; }
     AudioStreamBuilder* setDeviceId(int32_t v) { mockDevice=v; return this; }
+    AudioStreamBuilder* setBufferCapacityInFrames(int32_t) { return this; }
     AudioStreamBuilder* setFramesPerCallback(int32_t) { return this; }
     Result openStream(std::shared_ptr<AudioStream>& s) {
         if (direction==Direction::Input) ++mockInputOpens;

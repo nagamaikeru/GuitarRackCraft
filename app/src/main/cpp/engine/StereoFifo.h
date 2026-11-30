@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <algorithm>
-#include <array>
+#include <memory>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -12,7 +12,7 @@ template<uint32_t N> class StereoFifo {
     static_assert(N && (N & (N - 1)) == 0 && N < (1u << 30));
     alignas(64) std::atomic<uint32_t> head_{0};
     alignas(64) std::atomic<uint32_t> tail_{0};
-    std::array<float, 2 * N> data_{};
+    std::unique_ptr<float[]> data_ = std::make_unique<float[]>(2 * N);
 public:
     uint32_t available() const {
         const auto tail = tail_.load(std::memory_order_acquire);
@@ -24,8 +24,8 @@ public:
         const auto head = head_.load(std::memory_order_relaxed);
         n = std::min(n, N - (head - tail_.load(std::memory_order_acquire)));
         const auto off = head & (N - 1), first = std::min(n, N - off);
-        std::memcpy(data_.data() + 2 * off, src, 2 * first * sizeof(float));
-        std::memcpy(data_.data(), src + 2 * first, 2 * (n - first) * sizeof(float));
+        std::memcpy(data_.get() + 2 * off, src, 2 * first * sizeof(float));
+        std::memcpy(data_.get(), src + 2 * first, 2 * (n - first) * sizeof(float));
         head_.store(head + n, std::memory_order_release);
         return n;
     }
@@ -33,8 +33,8 @@ public:
         const auto tail = tail_.load(std::memory_order_relaxed);
         n = std::min(n, head_.load(std::memory_order_acquire) - tail);
         const auto off = tail & (N - 1), first = std::min(n, N - off);
-        std::memcpy(dst, data_.data() + 2 * off, 2 * first * sizeof(float));
-        std::memcpy(dst + 2 * first, data_.data(), 2 * (n - first) * sizeof(float));
+        std::memcpy(dst, data_.get() + 2 * off, 2 * first * sizeof(float));
+        std::memcpy(dst + 2 * first, data_.get(), 2 * (n - first) * sizeof(float));
         tail_.store(tail + n, std::memory_order_release);
         return n;
     }

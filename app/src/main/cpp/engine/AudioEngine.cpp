@@ -13,6 +13,14 @@
 
 namespace guitarrackcraft {
 using namespace std::chrono_literals;
+
+template<class Stream> static auto hardwareRate(const Stream& stream, int)
+    -> decltype(stream.getHardwareSampleRate()) { return stream.getHardwareSampleRate(); }
+template<class Stream> static int hardwareRate(const Stream&, long) { return 0; }
+
+static uint64_t micros(std::chrono::steady_clock::duration t) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(t).count();
+}
 AudioEngine::AudioEngine() : sampleRate_(48000), isRunning_(false) {}
 AudioEngine::~AudioEngine() { stop(); }
 
@@ -26,7 +34,12 @@ bool AudioEngine::start(float rate, int32_t, int32_t device, int32_t buffer) {
 }
 
 bool AudioEngine::openAt(int rate, int device) {
-    if (isRunning_ && chainRate_==rate && sampleRate_==rate && outputDeviceId_==device) return true;
+    if (isRunning_ && chainRate_==rate && sampleRate_==rate && outputDeviceId_==device &&
+        androidCapacity_>=outputBufferRequest_) {
+        outputStream_->setBufferSizeInFrames(outputBufferRequest_);
+        androidBuffer_=outputStream_->getBufferSizeInFrames();
+        return true;
+    }
     closeStreams();
     outputDeviceId_ = device;
     if (rate <= 0 || !createAudioStreams(rate)) { error_ = 2; return false; }
@@ -37,6 +50,7 @@ bool AudioEngine::openAt(int rate, int device) {
             error_ = 3; closeStreams(); return false;
         }
         chainRate_ = rate;
+        vstRate_=rate;
     }
     sampleRate_ = static_cast<float>(rate);
     endpoint_ = outputStream_.get();
@@ -63,22 +77,34 @@ void AudioEngine::stop() {
     if (recorder_.isRecording()) recorder_.stopRecording();
     chain_.deactivate();
     chainRate_ = 0;
+    vstRate_=0;
 }
 
 bool AudioEngine::isRunning() const { return isRunning_.load(); }
 
-bool AudioEngine::beginMusic(int64_t token, int rate, int64_t startFrame, double duration, int device) {
+bool AudioEngine::beginMusic(int64_t token, int rate, int64_t startFrame, double duration, int device, int prefetchMs, int outputFrames, bool live) {
     std::lock_guard lock(control_);
     if (rate < 8000 || rate > 384000 || startFrame < 0 || !std::isfinite(duration)) return false;
     if (!HeadphoneEq::valid(eqSpec_, rate)) { error_=4; return false; }
     quiesce();
     loaded_=false; playing_=false;
+    outputBufferRequest_=std::clamp(outputFrames, 1024, 8192);
+    prefetchMs=std::clamp(prefetchMs, 20, live ? 250 : 1000);
+    primeTarget_=static_cast<uint32_t>(int64_t(rate)*prefetchMs/1000);
+    renderTarget_=primeTarget_+std::max<uint32_t>(2048,primeTarget_/4);
+    sourceLimit_=std::min(kQueueCapacity, std::max<uint32_t>(2048,
+        live ? static_cast<uint32_t>(int64_t(rate)*std::max(prefetchMs/2,25)/1000) : primeTarget_+8192));
+    warmupFrames_=primeTarget_;
     if (!openAt(rate, device)) return false;
     token_=token;
     inputQueue_.clear(); outputQueue_.clear();
     position_=startFrame; duration_=duration;
     eof_=false; renderedEnd_=false; primed_=false; envelope_={}; error_=0;
-    starvedFrames_=0;
+    startedOutput_=false;
+    lastCallback_={};
+    inRamp_.reset(inputGain_.load());
+    outRamp_.reset(outputGain_.load());
+    resetDiagnostics();
     eq_=std::make_unique<HeadphoneEq>(eqSpec_,rate);
     pendingEq_.reset(); retiredEq_.reset();
     loaded_=true; routeMuted_=false; serving_=true;
@@ -91,7 +117,9 @@ bool AudioEngine::beginMusic(int64_t token, int rate, int64_t startFrame, double
 int AudioEngine::offerMusic(int64_t token, const float* pcm, uint32_t frames) {
     std::lock_guard lock(control_);
     if (token!=token_ || !loaded_ || eof_ || error_==1) return -1;
-    return static_cast<int>(inputQueue_.push(pcm, frames));
+    const auto room=sourceLimit_-std::min(sourceLimit_,inputQueue_.available());
+    if (!room && frames) telemetry_.producerWaits.fetch_add(1,std::memory_order_relaxed);
+    return static_cast<int>(inputQueue_.push(pcm, std::min(frames,room)));
 }
 void AudioEngine::endMusic(int64_t token) {
     std::lock_guard lock(control_); if (token==token_) eof_=true;
@@ -120,32 +148,55 @@ bool AudioEngine::setEq(EqSpec spec, int intendedRate) {
 void AudioEngine::render() {
 #ifdef __ANDROID__
     setpriority(PRIO_PROCESS,0,-12);
+    telemetry_.scheduleNice=getpriority(PRIO_PROCESS,0);
 #endif
     std::array<float,kMusicBlock*2> interleaved{};
     std::array<float,kMusicBlock> l{}, r{}, outL{}, outR{}, oldL{}, oldR{};
     const float* in[2]={l.data(), r.data()};
     float* out[2]={outL.data(),outR.data()};
-    const auto target = std::min<uint32_t>(12288, std::max<uint32_t>(4096,static_cast<uint32_t>(sampleRate_.load()/12)));
+    const float sampleRate=sampleRate_.load();
+    const auto rampFrames=static_cast<uint32_t>(sampleRate/100); // 10 ms at the current rate.
+    const auto budgetUs=static_cast<uint64_t>(kMusicBlock*1000000.0/sampleRate);
     for (;workerOn_; ) {
         const bool end=eof_.load();
-        const uint32_t n=std::min(kMusicBlock,inputQueue_.available());
+        const auto sourceAvailable=inputQueue_.available();
+        const uint32_t n=std::min(kMusicBlock,sourceAvailable);
         if (!n && end) { renderedEnd_=true; break; }
         if (routeMuted_ || !n ||
-            (n<kMusicBlock && !end) || outputQueue_.available()>=target) {
+            (n<kMusicBlock && !end) || outputQueue_.available()>=renderTarget_) {
             std::this_thread::sleep_for(playing_ ? 1ms : 5ms); continue;
         }
         auto t=std::chrono::steady_clock::now();
         inputQueue_.pop(interleaved.data(),n);
+        if (playing_) MusicTelemetry::markMin(telemetry_.inputMin,sourceAvailable-n);
         float inPeak=0;
+        uint32_t inputOvers=0;
+        inRamp_.retarget(inputGain_.load(std::memory_order_relaxed),rampFrames);
         for (unsigned i=0;i<kMusicBlock;i++) {
-            l[i]=i<n?interleaved[2*i]:0; r[i]=i<n?interleaved[2*i+1]:0;
-            inPeak=std::max({inPeak,std::abs(l[i]),std::abs(r[i])});
+            const float gain=inRamp_.next();
+            l[i]=i<n ? interleaved[2*i]*gain : 0;
+            r[i]=i<n ? interleaved[2*i+1]*gain : 0;
+            const auto left=std::abs(l[i]), right=std::abs(r[i]);
+            inPeak=std::max({inPeak,left,right});
+            inputOvers+=(left>1)+(right>1);
+        }
+        inputPeakLevel_=inPeak;
+        if (inputOvers) {
+            inputClipping_=true;
+            telemetry_.inputClips.fetch_add(inputOvers,std::memory_order_relaxed);
+            telemetry_.clippedInputBlocks.fetch_add(1,std::memory_order_relaxed);
         }
         if (chainBypass_ || wavBypassChain_) { outL=l; outR=r; }
-        else if (!chain_.processMusic(in,out,kMusicBlock)) {
-            error_=1; playing_=false;
-            LOGE("VST block failed, pausing at frame %lld",static_cast<long long>(position_.load()));
-            break;
+        else {
+            const auto vstStart=std::chrono::steady_clock::now();
+            const bool ok=chain_.processMusic(in,out,kMusicBlock);
+            telemetry_.vst.add(micros(std::chrono::steady_clock::now()-vstStart));
+            if (!ok) {
+                telemetry_.vstErrors.fetch_add(1,std::memory_order_relaxed);
+                error_=1; playing_=false;
+                LOGE("VST block failed, pausing at frame %lld",static_cast<long long>(position_.load()));
+                break;
+            }
         }
         std::unique_ptr<HeadphoneEq> previous;
         {
@@ -154,21 +205,19 @@ void AudioEngine::render() {
         }
         if (previous) { oldL=outL; oldR=outR; previous->process(oldL.data(),oldR.data()); }
         eq_->process(outL.data(),outR.data());
-        float peak=0;
         for (unsigned i=0;i<n;i++) {
             if (previous) {
                 float a=static_cast<float>(i+1)/kMusicBlock;
                 outL[i]=oldL[i]+a*(outL[i]-oldL[i]); outR[i]=oldR[i]+a*(outR[i]-oldR[i]);
             }
             interleaved[2*i]=outL[i]; interleaved[2*i+1]=outR[i];
-            peak=std::max({peak,std::abs(outL[i]),std::abs(outR[i])});
         }
         if (previous) { std::lock_guard lock(eqMutex_); retiredEq_=std::move(previous); }
         if (recorder_.isRecording()) recorder_.feedAudio(l.data(),outL.data(),outR.data(),n);
-        inputPeakLevel_=inPeak; outputPeakLevel_=peak;
-        if (inPeak>=1) inputClipping_=true;
-        if (peak>=1) outputClipping_=true;
-        cpuLoad_=std::chrono::duration<float>(std::chrono::steady_clock::now()-t).count()*sampleRate_/kMusicBlock;
+        const auto renderUs=micros(std::chrono::steady_clock::now()-t);
+        telemetry_.work.add(renderUs);
+        if (renderUs>budgetUs) telemetry_.deadline.fetch_add(1,std::memory_order_relaxed);
+        cpuLoad_=static_cast<float>(renderUs)/budgetUs;
         outputQueue_.push(interleaved.data(),n);
     }
 }
@@ -182,17 +231,56 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* stream,voi
     } else {
         uint32_t got=0;
         if (playing_) {
+            const auto now=std::chrono::steady_clock::now();
+            const auto rate=static_cast<uint32_t>(sampleRate_.load(std::memory_order_relaxed));
+            if (lastCallbackFrames_>0 && startedOutput_) {
+                const auto period=static_cast<uint64_t>(lastCallbackFrames_)*1000000/rate;
+                if (micros(now-lastCallback_)>period+std::max<uint64_t>(period/2,2000))
+                    telemetry_.callbackLate.fetch_add(1,std::memory_order_relaxed);
+            }
+            lastCallback_=now;
+            lastCallbackFrames_=frames;
             const bool end=renderedEnd_.load();
-            if (!primed_ && (outputQueue_.available()>=std::max<uint32_t>(2*frames,2048) || end)) primed_=true;
+            const auto available=outputQueue_.available();
+            if (startedOutput_ && !end) MusicTelemetry::markMin(telemetry_.outputMin,available);
+            if (primed_ && !end && available<static_cast<uint32_t>(frames)) {
+                primed_=false;
+                telemetry_.underrun.fetch_add(1,std::memory_order_relaxed);
+            }
+            if (!primed_ && (available>=std::max(primeTarget_,static_cast<uint32_t>(frames)) || end))
+                primed_=true;
             if (primed_) {
                 got=outputQueue_.pop(dst,frames);
                 position_.fetch_add(got);
-                if (got<static_cast<uint32_t>(frames)) {
-                    primed_=false;
-                    if (end && !outputQueue_.available()) playing_=false;
-                    else starvedFrames_.fetch_add(frames-got);
+                startedOutput_=startedOutput_ || got!=0;
+                if (end && !outputQueue_.available()) playing_=false;
+            }
+            if (startedOutput_ && !end && got<static_cast<uint32_t>(frames))
+                telemetry_.starved.fetch_add(frames-got,std::memory_order_relaxed);
+            outRamp_.retarget(outputGain_.load(std::memory_order_relaxed),rate/100);
+            float peak=0;
+            uint32_t outputOvers=0, invalid=0;
+            for (uint32_t i=0;i<got;i++) {
+                const float gain=outRamp_.next();
+                for (uint32_t ch=0;ch<2;ch++) {
+                    float& sample=dst[2*i+ch];
+                    const float scaled=sample*gain;
+                    if (!std::isfinite(scaled)) { sample=0; ++invalid; continue; }
+                    const float magnitude=std::abs(scaled);
+                    peak=std::max(peak,magnitude);
+                    outputOvers+=magnitude>1;
+                    sample=std::clamp(scaled,-1.0f,1.0f);
                 }
             }
+            outputPeakLevel_=peak;
+            if (outputOvers) {
+                outputClipping_=true;
+                telemetry_.outputClips.fetch_add(outputOvers,std::memory_order_relaxed);
+                telemetry_.clippedOutputCallbacks.fetch_add(1,std::memory_order_relaxed);
+            }
+            if (invalid) telemetry_.invalidOutput.fetch_add(invalid,std::memory_order_relaxed);
+        } else {
+            lastCallbackFrames_=0; outputPeakLevel_=0;
         }
         if (got) envelope_.apply(dst,got,true);
         if (got<static_cast<uint32_t>(frames)) envelope_.apply(dst+2*got,frames-got,false);
@@ -207,7 +295,7 @@ bool AudioEngine::reopenRoute(int device) {
     // Close on the control thread. Leave both queues and the Wine chain alive.
     closeStreams();
     while (readers_.load() != 0) std::this_thread::yield();
-    envelope_={}; primed_=false;
+    envelope_={}; primed_=false; startedOutput_=false; lastCallbackFrames_=0;
     bool ok=openAt(static_cast<int>(sampleRate_.load()),device);
     if (ok && isRunning_) routeMuted_=false;
     return ok;
@@ -226,7 +314,7 @@ bool AudioEngine::createAudioStreams(float rate) {
     b.setDirection(oboe::Direction::Output)->setAudioApi(oboe::AudioApi::AAudio)
      ->setPerformanceMode(oboe::PerformanceMode::None)->setSharingMode(oboe::SharingMode::Shared)
      ->setFormat(oboe::AudioFormat::Float)->setChannelCount(2)->setSampleRate(static_cast<int32_t>(rate))
-     ->setUsage(oboe::Usage::Media)->setFramesPerCallback(requestedBufferFrames_)->setCallback(this);
+     ->setUsage(oboe::Usage::Media)->setBufferCapacityInFrames(outputBufferRequest_)->setFramesPerCallback(requestedBufferFrames_)->setCallback(this);
     if (outputDeviceId_) b.setDeviceId(outputDeviceId_);
     auto result=b.openStream(outputStream_);
     if (result!=oboe::Result::OK || !outputStream_) return false;
@@ -237,14 +325,19 @@ bool AudioEngine::createAudioStreams(float rate) {
         closeStreams(); return false;
     }
     callbackFrameCount_=requestedBufferFrames_;
-    s->setBufferSizeInFrames(s->getBufferCapacityInFrames());
+    s->setBufferSizeInFrames(outputBufferRequest_);
+    streamRate_=s->getSampleRate();
+    hardwareRate_=hardwareRate(*s,0);
+    androidCapacity_=s->getBufferCapacityInFrames();
+    androidBuffer_=s->getBufferSizeInFrames();
+    xRunBaseline_=0;
     LOGI("opened rate=%d device=%d burst=%d capacity=%d",s->getSampleRate(),s->getDeviceId(),
          s->getFramesPerBurst(),s->getBufferCapacityInFrames());
     return true;
 }
 
 void AudioEngine::closeStreams() {
-    endpoint_=nullptr; isRunning_=false;
+    endpoint_=nullptr; isRunning_=false; streamRate_=0; hardwareRate_=0; androidCapacity_=0; androidBuffer_=0;
     if (outputStream_) { outputStream_->stop(); outputStream_->close(); outputStream_.reset(); }
 }
 AudioEngine::StreamInfo AudioEngine::getStreamInfo() const {
@@ -273,5 +366,33 @@ float AudioEngine::getOutputLevel() const { return outputPeakLevel_; }
 float AudioEngine::getCpuLoad() const { return cpuLoad_; }
 bool AudioEngine::isInputClipping() const { return inputClipping_; }
 bool AudioEngine::isOutputClipping() const { return outputClipping_; }
+void AudioEngine::setMusicGains(float inputDb,float outputDb) {
+    if (std::isfinite(inputDb)) inputGain_=SmoothGain::fromDb(std::clamp(inputDb,-30.0f,12.0f));
+    if (std::isfinite(outputDb)) outputGain_=SmoothGain::fromDb(std::clamp(outputDb,-30.0f,12.0f));
+}
+
+std::array<int64_t,32> AudioEngine::diagnostics() const {
+    const int rate=static_cast<int>(sampleRate_.load());
+    const auto& t=telemetry_;
+    return {
+        rate, vstRate_, streamRate_, hardwareRate_, kMusicBlock, androidCapacity_, androidBuffer_,
+        inputQueue_.available(), outputQueue_.available(), MusicTelemetry::minimum(t.inputMin),
+        MusicTelemetry::minimum(t.outputMin), static_cast<int64_t>(t.work.average()),
+        static_cast<int64_t>(t.work.maximum.load()), static_cast<int64_t>(t.vst.average()),
+        static_cast<int64_t>(t.vst.maximum.load()), static_cast<int64_t>(t.deadline.load()),
+        std::max(0,getXRunCount()-xRunBaseline_.load()), static_cast<int64_t>(t.underrun.load()),
+        static_cast<int64_t>(t.overrun.load()), static_cast<int64_t>(t.starved.load()),
+        static_cast<int64_t>(t.inputClips.load()), static_cast<int64_t>(t.outputClips.load()),
+        static_cast<int64_t>(t.vstErrors.load()), static_cast<int64_t>(t.invalidOutput.load()),
+        static_cast<int64_t>(t.producerWaits.load()), static_cast<int64_t>(t.callbackLate.load()),
+        warmupFrames_, error_, t.scheduleNice, kQueueCapacity,
+        static_cast<int64_t>(t.clippedInputBlocks.load()), static_cast<int64_t>(t.clippedOutputCallbacks.load())
+    };
+}
+void AudioEngine::resetDiagnostics() {
+    telemetry_.clear();
+    xRunBaseline_=getXRunCount();
+    resetClipping();
+}
 void AudioEngine::resetClipping() { inputClipping_=false; outputClipping_=false; }
 }

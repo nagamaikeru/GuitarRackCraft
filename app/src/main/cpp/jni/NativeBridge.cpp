@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <array>
 /*
  * Copyright (C) 2026 Kamil Lulko <kamil.lulko@gmail.com>
  *
@@ -724,8 +726,8 @@ Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeGetParameter(JNIEnv* 
 // --- WAV real-time playback ---
 
 JNIEXPORT jboolean JNICALL
-Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeBeginMusic(JNIEnv*, jobject, jlong token, jint rate, jlong frame, jdouble duration, jint device) {
-    return g_ctx && g_ctx->audioEngine && g_ctx->audioEngine->beginMusic(token,rate,frame,duration,device);
+Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeBeginMusic(JNIEnv*, jobject, jlong token, jint rate, jlong frame, jdouble duration, jint device, jint prefetchMs, jint outputFrames, jboolean live) {
+    return g_ctx && g_ctx->audioEngine && g_ctx->audioEngine->beginMusic(token,rate,frame,duration,device,prefetchMs,outputFrames,live==JNI_TRUE);
 }
 JNIEXPORT jint JNICALL
 Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeOfferMusic(JNIEnv* env, jobject, jlong token, jobject pcm, jint offset, jint count) {
@@ -749,12 +751,36 @@ Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeMusicStats(JNIEnv* en
     jint v[4]{};
     if(g_ctx && g_ctx->audioEngine) {
         auto& e=*g_ctx->audioEngine;
-        v[0]=e.error(); v[1]=e.sourceBuffered(); v[2]=e.buffered(); v[3]=e.starvations();
+        v[0]=e.error(); v[1]=e.sourceBuffered(); v[2]=e.buffered(); v[3]=static_cast<jint>(std::min<uint64_t>(e.starvations(),2147483647));
     }
     auto result=env->NewIntArray(4);
     if(result) env->SetIntArrayRegion(result,0,4,v);
     return result;
 }
+JNIEXPORT void JNICALL
+Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeMusicGains(JNIEnv*,jobject,jfloat input,jfloat output) {
+    if (g_ctx && g_ctx->audioEngine) g_ctx->audioEngine->setMusicGains(input,output);
+}
+JNIEXPORT jlongArray JNICALL
+Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeMusicDiagnostics(JNIEnv* env,jobject) {
+    std::array<jlong,32> data{};
+    if (g_ctx && g_ctx->audioEngine) {
+        auto stats=g_ctx->audioEngine->diagnostics();
+        std::copy(stats.begin(),stats.end(),data.begin());
+    }
+    auto array=env->NewLongArray(static_cast<jsize>(data.size()));
+    if (array) env->SetLongArrayRegion(array,0,static_cast<jsize>(data.size()),data.data());
+    return array;
+}
+JNIEXPORT void JNICALL
+Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeResetMusicDiagnostics(JNIEnv*,jobject) {
+    if (g_ctx && g_ctx->audioEngine) g_ctx->audioEngine->resetDiagnostics();
+}
+JNIEXPORT void JNICALL
+Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeCaptureOverrun(JNIEnv*,jobject) {
+    if (g_ctx && g_ctx->audioEngine) g_ctx->audioEngine->noteCaptureOverrun();
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeMusicEq(JNIEnv* env,jobject,jboolean enabled,jdouble pre,jdouble output,
         jdoubleArray bands,jint irRate,jfloatArray left,jfloatArray right,jint rate) {
