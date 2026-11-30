@@ -25,6 +25,8 @@ struct MusicTelemetry {
     std::atomic<uint64_t> clippedInputBlocks{0}, clippedOutputCallbacks{0};
     std::atomic<uint64_t> producerWaits{0}, callbackLate{0};
     std::atomic<int> scheduleNice{0};
+    std::atomic<uint64_t> renderedFrames{0}, processedBlocks{0}, bypassBlocks{0}, deliveredFrames{0}, callbacks{0};
+    std::atomic<float> prePluginPeak{0}, postPluginPeak{0}, pluginDifferencePeak{0}, deliveredPeak{0};
     static void markMin(std::atomic<uint32_t>& value, uint32_t frames) {
         auto old=value.load(std::memory_order_relaxed);
         while (frames<old && !value.compare_exchange_weak(old,frames,std::memory_order_relaxed)) {}
@@ -37,6 +39,8 @@ struct MusicTelemetry {
         deadline=0; underrun=0; overrun=0; starved=0; inputClips=0; outputClips=0;
         vstErrors=0; invalidOutput=0; clippedInputBlocks=0; clippedOutputCallbacks=0;
         producerWaits=0; callbackLate=0;
+        renderedFrames=0; processedBlocks=0; bypassBlocks=0; deliveredFrames=0; callbacks=0;
+        prePluginPeak=0; postPluginPeak=0; pluginDifferencePeak=0; deliveredPeak=0;
     }
 };
 }
