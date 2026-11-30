@@ -763,7 +763,7 @@ Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeMusicGains(JNIEnv*,jo
 }
 JNIEXPORT jlongArray JNICALL
 Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeMusicDiagnostics(JNIEnv* env,jobject) {
-    std::array<jlong,32> data{};
+    std::array<jlong,46> data{};
     if (g_ctx && g_ctx->audioEngine) {
         auto stats=g_ctx->audioEngine->diagnostics();
         std::copy(stats.begin(),stats.end(),data.begin());
