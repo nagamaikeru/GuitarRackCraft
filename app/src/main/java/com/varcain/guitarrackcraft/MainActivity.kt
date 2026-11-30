@@ -22,6 +22,7 @@ package com.varcain.guitarrackcraft
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
@@ -39,6 +40,7 @@ import androidx.lifecycle.lifecycleScope
 import com.varcain.guitarrackcraft.debug.DebugHooks
 import com.varcain.guitarrackcraft.engine.AudioEngine
 import com.varcain.guitarrackcraft.engine.EngineInitHelper
+import com.varcain.guitarrackcraft.engine.LegacyMigrationGate
 import com.varcain.guitarrackcraft.ui.loading.PluginExtractScreen
 import com.varcain.guitarrackcraft.ui.navigation.AppNavigation
 import com.varcain.guitarrackcraft.ui.theme.GuitarRackCraftTheme
@@ -85,10 +87,34 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var waitingForMigration=false
+    private var mountedRack=false
+    private val migration=registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        waitingForMigration=false
+        if (LegacyMigrationGate.needsDecision(this)) finish() else mountRack()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("waitingForMigration",waitingForMigration)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (LegacyMigrationGate.needsDecision(this)) {
+            waitingForMigration=true
+            if (savedInstanceState?.getBoolean("waitingForMigration") != true) {
+                migration.launch(Intent().setClassName(this,"com.varcain.guitarrackcraft.update.MigrationActivity"))
+            }
+            return
+        }
+        mountRack()
+    }
 
+    private fun mountRack() {
+        if (mountedRack) return
+        mountedRack=true
         // Handle auth callback if activity started via deep link
         handleAuthIntent(intent)
 
@@ -262,7 +288,7 @@ class MainActivity : ComponentActivity() {
         // When isFinishing() is false, the activity is being recreated (e.g. config change);
         // don't stop the engine so the new instance keeps the same running stream.
         android.util.Log.i("AudioLifecycle", "MainActivity.onDestroy (isFinishing=$isFinishing)")
-        if (isFinishing() && !com.varcain.guitarrackcraft.engine.MusicService.active) {
+        if (engineReady && isFinishing() && !com.varcain.guitarrackcraft.engine.MusicService.active) {
             android.util.Log.i("AudioLifecycle", "MainActivity.onDestroy (finishing) -> stopEngine()")
             Thread { if (!com.varcain.guitarrackcraft.engine.MusicService.active) AudioEngine.stop() }.start()
         }

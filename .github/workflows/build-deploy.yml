@@ -124,9 +124,10 @@ jobs:
       # ── 6. Decode release keystore ───────────────────────────────────────
       - name: Decode upload keystore
         env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_B64: ${{ secrets.MUSIC_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.MUSIC_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.MUSIC_KEY_ALIAS }}
+          MUSIC_CERT_SHA256: ${{ vars.MUSIC_UPDATE_CERT_SHA256 }}
         run: |
           if [ -z "$KEYSTORE_B64" ]; then
             echo "::error::KEYSTORE_BASE64 secret is not set"
@@ -140,7 +141,13 @@ jobs:
             echo "::error::the keystore doesn't open with KEYSTORE_PASSWORD, or has no KEY_ALIAS entry"
             exit 1
           fi
-          echo "Keystore decoded and validated OK"
+          public_hash=$(keytool -exportcert -keystore "$RUNNER_TEMP/upload.keystore" \
+             -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" | sha256sum | cut -d' ' -f1)
+          [[ "$MUSIC_CERT_SHA256" =~ ^[a-f0-9]{64}$ && "$public_hash" == "$MUSIC_CERT_SHA256" ]] || {
+            echo "::error::Music release signing certificate does not match MUSIC_UPDATE_CERT_SHA256"
+            exit 1
+          }
+          echo "Music signing key and pinned certificate validated"
 
       # ── 7. Patch version ─────────────────────────────────────────────────
       - name: Set versionCode and versionName
@@ -173,9 +180,9 @@ jobs:
         env:
           # app/build.gradle.kts reads them as the RELEASE_* Gradle properties.
           ORG_GRADLE_PROJECT_RELEASE_STORE_FILE: ${{ runner.temp }}/upload.keystore
-          ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          ORG_GRADLE_PROJECT_RELEASE_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD: ${{ secrets.MUSIC_KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_RELEASE_KEY_ALIAS: ${{ secrets.MUSIC_KEY_ALIAS }}
+          ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD: ${{ secrets.MUSIC_KEY_PASSWORD }}
         run: ./gradlew assembleFullRelease
 
       - name: Save Gradle cache

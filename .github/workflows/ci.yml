@@ -65,6 +65,8 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Ivsthost_lib/external tests/music/test_guest_ring.c -o /tmp/test_guest_ring
           /tmp/test_guest_ring
+      - name: Validate legacy migration archive
+        run: python3 -B tests/music/test_legacy_backup.py
       - name: Build and run X11 unit tests
         run: |
           mkdir -p build/tests && cd build/tests

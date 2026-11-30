@@ -7,6 +7,7 @@ package com.varcain.guitarrackcraft
 
 import android.app.Application
 import android.util.Log
+import com.varcain.guitarrackcraft.engine.LegacyMigrationGate
 import com.varcain.guitarrackcraft.engine.NativeEngine
 import com.varcain.guitarrackcraft.engine.RendererPreferenceManager
 import com.varcain.guitarrackcraft.engine.WineEnvFile
@@ -46,6 +47,11 @@ class VstHostApplication : Application() {
             Log.i(TAG, "VstHostApplication.onCreate skipping setup in non-main process: $procName")
             return
         }
+        if (LegacyMigrationGate.needsDecision(this)) LegacyMigrationGate.onReady = ::stageWine
+        else stageWine()
+    }
+
+    private fun stageWine() {
         Log.i(TAG, "VstHostApplication.onCreate — staging wine on background thread")
         scope.launch {
             runCatching { MusicUpdates.cleanup(this@VstHostApplication) }

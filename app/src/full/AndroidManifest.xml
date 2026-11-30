@@ -9,6 +9,7 @@
         tools:replace="android:name">
 
         <activity android:name="com.varcain.guitarrackcraft.update.UpdateActivity" android:exported="false" />
+        <activity android:name="com.varcain.guitarrackcraft.update.MigrationActivity" android:exported="false" />
 
         <!-- VST editor activity. Lives in the MAIN process so it shares the
              in-process X11 server + libvsthost.so state with the audio
