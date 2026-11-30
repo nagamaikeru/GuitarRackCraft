@@ -7,6 +7,7 @@ import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import android.media.projection.MediaProjection
 import android.os.*
+import android.util.Log
 import android.content.pm.PackageManager
 import rikka.shizuku.Shizuku
 import java.nio.ByteBuffer
@@ -82,16 +83,48 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
             effects.clear()
         }
         try {
+            // AudioPolicy.createAudioRecordSink uses getMinBufferSize internally.
+            // An unspecified sample rate is not valid for that query.
+            // Probe supported PCM parameters before registering a capture policy;
+            // do not register multiple policies against one consent token.
+            val candidates=listOf(
+                48000 to AudioFormat.ENCODING_PCM_FLOAT,
+                44100 to AudioFormat.ENCODING_PCM_FLOAT,
+                48000 to AudioFormat.ENCODING_PCM_16BIT,
+                44100 to AudioFormat.ENCODING_PCM_16BIT
+            )
+            val probes=candidates.map { (rate,encoding) ->
+                val frameBytes=if(encoding==AudioFormat.ENCODING_PCM_FLOAT) 8 else 4
+                val min=AudioRecord.getMinBufferSize(rate,AudioFormat.CHANNEL_IN_STEREO,encoding)
+                Log.i("MusicCapture","Probe rate=$rate encoding=$encoding minBytes=$min frameBytes=$frameBytes")
+                Triple(rate,encoding,min)
+            }
+            val (requestedRate,encoding,minBytes)=probes.firstOrNull { (_,enc,min) ->
+                val frameBytes=if(enc==AudioFormat.ENCODING_PCM_FLOAT) 8 else 4
+                min>0 && min%frameBytes==0
+            } ?: error("No supported stereo capture format: ${probes.joinToString()}")
+            val floating=encoding==AudioFormat.ENCODING_PCM_FLOAT
+            val frameBytes=if(floating) 8 else 4
             val format=AudioFormat.Builder().setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
-                .setEncoding(AudioFormat.ENCODING_PCM_FLOAT).build()
+                .setSampleRate(requestedRate).setEncoding(encoding).build()
+            continueIfCancelled()
             val config=AudioPlaybackCaptureConfiguration.Builder(projection).addMatchingUid(uid)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA).addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()
-            val audio=AudioRecord.Builder().setAudioFormat(format).setAudioPlaybackCaptureConfig(config).build()
+            val audio=AudioRecord.Builder().setAudioFormat(format).setAudioPlaybackCaptureConfig(config)
+                .setBufferSizeInBytes(minBytes).build()
             rec=audio
-            check(audio.state==AudioRecord.STATE_INITIALIZED && audio.channelCount==2 && audio.audioFormat==AudioFormat.ENCODING_PCM_FLOAT)
+            check(audio.state==AudioRecord.STATE_INITIALIZED && audio.channelCount==2 &&
+                audio.audioFormat==encoding && audio.sampleRate==requestedRate) {
+                "Unexpected capture format: state=${audio.state} channels=${audio.channelCount} rate=${audio.sampleRate} encoding=${audio.audioFormat}"
+            }
             audio.startRecording()
+            check(audio.recordingState==AudioRecord.RECORDSTATE_RECORDING) { "AudioRecord failed to start" }
+            val captureFormat="${audio.sampleRate} Hz · ${if(floating) "Float32" else "PCM16 → Float32"}"
+            Log.i("MusicCapture","Capture started: $captureFormat, bufferFrames=${audio.bufferSizeInFrames}, package=$pkg")
+            message("Capture ready · $captureFormat")
             val pcm=ByteBuffer.allocateDirect(8192).order(ByteOrder.nativeOrder())
+            val raw=if(floating) pcm else ByteBuffer.allocateDirect(1024*frameBytes).order(ByteOrder.nativeOrder())
             var token=0L
             var lastSignal=0L
             var wasWaiting=false
@@ -103,15 +136,20 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     Thread.sleep(40)
                     continue
                 }
-                pcm.clear()
-                val bytes=audio.read(pcm,pcm.capacity(),AudioRecord.READ_NON_BLOCKING)
-                check(bytes>=0 && bytes%8==0) { "Capture read failed ($bytes)" }
+                raw.clear()
+                val bytes=audio.read(raw,raw.capacity(),AudioRecord.READ_NON_BLOCKING)
+                check(bytes>=0 && bytes%frameBytes==0) { "Capture read failed ($bytes, frame size $frameBytes)" }
                 if(bytes==0) { Thread.sleep(3); continue }
+                val frames=bytes/frameBytes
+                if(!floating) {
+                    pcm.clear()
+                    // Preserve interleaved L/R order and the original PCM16 values exactly.
+                    for(i in 0 until frames*2) pcm.putFloat(i*4,raw.getShort(i*2).toFloat()/32768.0f)
+                }
                 val now=SystemClock.elapsedRealtime()
                 val current=if(privileged && now-inspected>2500) emptySet() else ids
-                val frames=bytes/8
                 var signal=false
-                for(i in 0 until bytes/4) if(kotlin.math.abs(pcm.getFloat(i*4))>0.000001f) { signal=true; break }
+                for(i in 0 until frames*2) if(kotlin.math.abs(pcm.getFloat(i*4))>0.000001f) { signal=true; break }
                 if(signal) lastSignal=now
                 if(current!=effects.keys || effects.values.any { !it.hasControl() || !it.enabled }) {
                     NativeEngine.getInstance().wavPause()
@@ -129,7 +167,7 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     if(effects.isNotEmpty()) continue // Discard the block captured before attenuation.
                 }
                 if(effects.isEmpty()) {
-                    if(!wasWaiting) message("Waiting for permitted audio and a verified player session")
+                    if(!wasWaiting) message("Waiting for permitted audio and a verified player session · $captureFormat")
                     wasWaiting=true
                     continue
                 }
@@ -147,7 +185,7 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     MusicRoutes.bind(device)
                     NativeEngine.getInstance().wavPlay()
                     streaming=true; wasWaiting=false
-                    message("Processing $pkg · ${audio.sampleRate} Hz")
+                    message("Processing $pkg · $captureFormat")
                 }
                 pcm.position(0)
                 val deadline=SystemClock.elapsedRealtime()+750
@@ -158,7 +196,12 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     }
                 }
             }
-        } catch(e: Exception) { if(on.get()) fail(e.message ?: "Playback capture ended") }
+        } catch(e: Exception) {
+            if(on.get()) {
+                Log.e("MusicCapture","Playback capture failed for $pkg",e)
+                fail(e.message ?: "Playback capture ended")
+            }
+        }
         finally {
             if(streaming && WavPlayer.live) NativeEngine.getInstance().wavPause()
             releaseEffects()
