@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package com.varcain.guitarrackcraft.engine
+
+import android.content.Context
+import android.media.AudioDeviceInfo
+import android.os.SystemClock
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.ArrayDeque
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+
+internal object MusicDiagnostics {
+    private val executor=Executors.newSingleThreadScheduledExecutor { r -> Thread(r,"Music diagnostics") }
+    private val lock=Any()
+    private val history=ArrayDeque<JSONObject>()
+    private var sampler: ScheduledFuture<*>?=null
+    private var wallStart=0L
+    private var monoStart=0L
+    private var dropped=0L
+    @Volatile var recording=false
+        private set
+    @Volatile var source="idle"
+        private set
+    @Volatile var decoded="unknown"
+        private set
+    @Volatile var sourceRate=0
+        private set
+    @Volatile var projection="inactive"
+        private set
+    @Volatile var capture="inactive"
+        private set
+
+    private val keys=listOf(
+        "processingHz","vstConfiguredHz","androidStreamHz","androidHardwareHz","vstBlockFrames",
+        "androidCapacityFrames","androidBufferFrames","inputQueueFrames","outputQueueFrames",
+        "inputMinimumFrames","outputMinimumFrames","averageRenderUs","maxRenderUs","averageVstChainUs",
+        "maxVstChainUs","deadlineMisses","routeXRuns","underrunEvents","captureOverruns","starvedFrames",
+        "inputClippedSamples","outputClippedSamples","vstErrors","nonFiniteOutputSamples","producerBackpressure",
+        "lateAndroidCallbacks","prefetchFrames","engineError","renderNice","ringCapacityFrames",
+        "clippedInputBlocks","clippedOutputCallbacks"
+    )
+
+    fun source(format: String, rate: Int, pcm: String) {
+        source=format; sourceRate=rate; decoded=pcm
+        event("source","format=$format inputHz=$rate pcm=$pcm")
+    }
+    fun capture(state: String) { capture=state; event("capture",state) }
+    fun projection(state: String) { projection=state; event("projection",state) }
+    fun route(event: String, device: AudioDeviceInfo?=null) {
+        val type=when(device?.type) {
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_HEARING_AID -> "Bluetooth"
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "wired"
+            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "USB"
+            else -> "unknown"
+        }
+        event("route","$event $type")
+    }
+    fun now(): JSONObject {
+        val nums=if(EngineInitHelper.initialized) NativeEngine.getInstance().nativeMusicDiagnostics() else LongArray(keys.size)
+        val snapshot=JSONObject()
+        for(i in keys.indices) snapshot.put(keys[i],nums.getOrElse(i){0})
+        val budget=if(nums[0]>0) nums[4]*1_000_000.0/nums[0] else 0.0
+        snapshot.put("averageRenderLoadPct",if(budget>0) nums[11]*100/budget else 0)
+        snapshot.put("maxRenderLoadPct",if(budget>0) nums[12]*100/budget else 0)
+        snapshot.put("sourceFormat",source).put("sourceHz",sourceRate).put("decodedPcm",decoded)
+        snapshot.put("inputGainDb",MusicControls.gains.value.input).put("outputGainDb",MusicControls.gains.value.output)
+        snapshot.put("capture",capture).put("projection",projection).put("shizukuAdbAuthorized",LiveInput.shizukuReady())
+        return snapshot
+    }
+    private fun add(kind: String,payload: JSONObject) {
+        synchronized(lock) {
+            if(!recording) return
+            if(history.size>=6000) { history.removeFirst(); dropped++ }
+            history.add(JSONObject().put("ms",SystemClock.elapsedRealtime()-monoStart).put("kind",kind).put("data",payload))
+        }
+    }
+    // Events accept technical labels only. Callers supply no package, filename, address, stack trace or PCM.
+    fun event(kind: String,value: String) {
+        if(recording) add(kind,JSONObject().put("value",value))
+    }
+    fun start() {
+        synchronized(lock) {
+            if(recording) return
+            history.clear(); dropped=0
+            wallStart=System.currentTimeMillis(); monoStart=SystemClock.elapsedRealtime()
+            recording=true
+            sampler=executor.scheduleWithFixedDelay({ runCatching { add("sample",now()) } },0,500,TimeUnit.MILLISECONDS)
+        }
+        event("recording","started")
+    }
+    fun stop() {
+        synchronized(lock) {
+            if(!recording) return
+            event("recording","stopped")
+            recording=false
+            sampler?.cancel(false); sampler=null
+        }
+    }
+    fun reset() {
+        if(EngineInitHelper.initialized) NativeEngine.getInstance().nativeResetMusicDiagnostics()
+        event("statistics","reset")
+    }
+    fun export(): String {
+        val records=synchronized(lock) { Triple(wallStart,dropped,history.toList()) }
+        return JSONObject().put("version",1).put("startedUnixMs",records.first)
+            .put("expiredRecords",records.second).put("events",JSONArray(records.third))
+            .put("current",now()).toString(2)
+    }
+}

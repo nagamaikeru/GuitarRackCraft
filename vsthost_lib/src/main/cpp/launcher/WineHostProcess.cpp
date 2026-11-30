@@ -841,9 +841,20 @@ WineHostProcess::~WineHostProcess() {
     }
     if (pid_ > 0) {
         killHard();
-        int status = 0;
-        ::waitpid(pid_, &status, 0);
-        pid_ = -1;
+        if (pid_ > 0) {
+            // Only our own child may be reaped. A successful killHard() sets
+            // pid_ to -1, which would otherwise target any child of the app.
+            const pid_t child = pid_;
+            try {
+                std::thread([child] {
+                    int status = 0;
+                    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+                }).detach();
+            } catch (const std::system_error& e) {
+                LOGW("WineHostProcess: cannot start reaper for pid=%d: %s", child, e.what());
+            }
+            pid_ = -1;
+        }
     }
 }
 
@@ -1514,7 +1525,10 @@ void WineHostProcess::killHard() {
  * thread is stuck. */
 void WineHostProcess::startWatchdog() {
     if (pid_ <= 0) return;
-    watchdogRunning_ = true;
+    {
+        std::lock_guard lock(watchdogMutex_);
+        watchdogRunning_ = true;
+    }
     watchdogThread_ = std::thread([this, pid = pid_]() {
         struct TS {
             long lastTotal = -1;
@@ -1534,9 +1548,12 @@ void WineHostProcess::startWatchdog() {
         long lastProcessTotal = -1;
         int  hotStreak        = 0;
 
-        while (watchdogRunning_.load()) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            if (!watchdogRunning_.load()) break;
+        for (;;) {
+            {
+                std::unique_lock lock(watchdogMutex_);
+                if (watchdogCondition_.wait_for(lock, std::chrono::seconds(1),
+                                               [this] { return !watchdogRunning_; })) break;
+            }
             pollCount++;
 
             char taskDir[64];
@@ -1705,6 +1722,10 @@ void WineHostProcess::startWatchdog() {
 }
 
 void WineHostProcess::stopWatchdog() {
-    watchdogRunning_ = false;
+    {
+        std::lock_guard lock(watchdogMutex_);
+        watchdogRunning_ = false;
+    }
+    watchdogCondition_.notify_all();
     if (watchdogThread_.joinable()) watchdogThread_.join();
 }

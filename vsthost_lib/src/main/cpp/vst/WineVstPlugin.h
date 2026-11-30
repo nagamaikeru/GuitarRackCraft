@@ -3,6 +3,7 @@
 
 #include "plugin/IPlugin.h"
 #include "vst/VstFactory.h"
+#include "MusicContinuity.h"
 #include "../ipc/SharedRing.h"
 #include "../ipc/PickerChannel.h"
 #include "../launcher/WineHostProcess.h"
@@ -35,6 +36,8 @@ public:
     ~WineVstPlugin() override;
 
     void activate(float sampleRate, uint32_t bufferSize) override;
+    bool configureMusic(float rate, uint32_t frames) override;
+    bool processMusic(const float* const* in, float* const* out, uint32_t n) override;
     void deactivate() override;
     void process(const float* const* inputs, float* const* outputs, uint32_t numFrames) override;
 
@@ -96,6 +99,8 @@ private:
     bool restoreGuestStateBlob(const std::vector<uint8_t>& blob) const;
 
     std::atomic<int32_t> underruns_{0};
+    bool outputPrimed_ = false; // audio thread only while active
+    MusicContinuity continuity_;
 };
 
 } // namespace vsthost

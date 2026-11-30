@@ -1,0 +1,66 @@
+#pragma once
+// Test-only fake audio endpoint. Never linked into Android builds.
+#include <cstdint>
+#include <memory>
+namespace oboe {
+enum class Direction { Input, Output };
+enum class AudioApi { AAudio, Unspecified };
+enum class PerformanceMode { None, LowLatency };
+enum class SharingMode { Shared, Exclusive };
+enum class AudioFormat { Float };
+enum class Usage { Media };
+enum class Result { OK, Error };
+enum class DataCallbackResult { Continue, Stop };
+inline const char* convertToText(Result) { return "mock"; }
+struct IntResult { explicit operator bool() const { return true; } int32_t value() const { return 0; } };
+inline int mockRate=48000, mockDevice=0, forcedRate=0;
+class AudioStream {
+public:
+    AudioApi getAudioApi() { return AudioApi::AAudio; }
+    SharingMode getSharingMode() { return SharingMode::Shared; }
+    PerformanceMode getPerformanceMode() { return PerformanceMode::None; }
+    AudioFormat getFormat() { return AudioFormat::Float; }
+    int32_t getFramesPerBurst() { return 192; }
+    int32_t getChannelCount() { return 2; }
+    int32_t getSampleRate() { return forcedRate ? forcedRate : mockRate; }
+    int32_t getDeviceId() { return mockDevice; }
+    int32_t getBufferSizeInFrames() { return 2048; }
+    int32_t getBufferCapacityInFrames() { return 4096; }
+    int64_t getFramesWritten() { return 0; }
+    int64_t getFramesRead() { return 0; }
+    IntResult getXRunCount() { return {}; }
+    IntResult setBufferSizeInFrames(int32_t) { return {}; }
+    Result requestStart() { return Result::OK; }
+    Result stop() { return Result::OK; }
+    Result close() { return Result::OK; }
+};
+class AudioStreamCallback {
+public:
+    virtual ~AudioStreamCallback() = default;
+    virtual DataCallbackResult onAudioReady(AudioStream*, void*, int32_t)=0;
+    virtual void onErrorBeforeClose(AudioStream*, Result)=0;
+    virtual void onErrorAfterClose(AudioStream*, Result)=0;
+};
+inline AudioStream* mockStream = nullptr;
+inline int mockInputOpens = 0;
+class AudioStreamBuilder {
+    Direction direction = Direction::Output;
+public:
+    AudioStreamBuilder* setDirection(Direction d) { direction=d; return this; }
+    AudioStreamBuilder* setAudioApi(AudioApi) { return this; }
+    AudioStreamBuilder* setPerformanceMode(PerformanceMode) { return this; }
+    AudioStreamBuilder* setSharingMode(SharingMode) { return this; }
+    AudioStreamBuilder* setFormat(AudioFormat) { return this; }
+    AudioStreamBuilder* setChannelCount(int32_t) { return this; }
+    AudioStreamBuilder* setSampleRate(int32_t v) { mockRate=v; return this; }
+    AudioStreamBuilder* setUsage(Usage) { return this; }
+    AudioStreamBuilder* setCallback(AudioStreamCallback*) { return this; }
+    AudioStreamBuilder* setDeviceId(int32_t v) { mockDevice=v; return this; }
+    AudioStreamBuilder* setBufferCapacityInFrames(int32_t) { return this; }
+    AudioStreamBuilder* setFramesPerCallback(int32_t) { return this; }
+    Result openStream(std::shared_ptr<AudioStream>& s) {
+        if (direction==Direction::Input) ++mockInputOpens;
+        s=std::make_shared<AudioStream>(); mockStream=s.get(); return Result::OK;
+    }
+};
+}

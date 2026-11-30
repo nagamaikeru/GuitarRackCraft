@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -108,6 +110,8 @@ private:
     // Stored as void* because we dlsym the API rather than link directly —
     // minSdk is 27 so we can't reference the symbols at build time.
     void* perfHintSession_ = nullptr;
-    std::atomic<bool> watchdogRunning_{false};
+    std::mutex watchdogMutex_;
+    std::condition_variable watchdogCondition_;
+    bool watchdogRunning_ = false;
     std::thread watchdogThread_;
 };

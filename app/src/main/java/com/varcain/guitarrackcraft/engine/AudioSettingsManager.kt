@@ -36,12 +36,7 @@ object AudioSettingsManager {
     private const val KEY_BUFFER_SIZE = "bufferSize"
 
     val BUFFER_SIZE_OPTIONS = listOf(
-        0 to "Auto",
-        16 to "16",
-        32 to "32",
-        64 to "64",
-        128 to "128",
-        256 to "256",
+        0 to "Auto (1024)",
         512 to "512",
         1024 to "1024"
     )

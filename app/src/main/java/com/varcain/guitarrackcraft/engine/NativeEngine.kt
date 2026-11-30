@@ -404,11 +404,20 @@ class NativeEngine private constructor() {
 
     // --- WAV real-time playback ---
 
-    external fun nativeLoadWav(path: String): Boolean
+    external fun nativeBeginMusic(token: Long, rate: Int, startFrame: Long, duration: Double, device: Int, prefetchMs: Int, outputFrames: Int, live: Boolean): Boolean
+    external fun nativeOfferMusic(token: Long, pcm: java.nio.ByteBuffer, offset: Int, frames: Int): Int
+    external fun nativeEndMusic(token: Long)
+    external fun nativeMusicRoute(device: Int): Boolean
+    external fun nativeMusicGains(input: Float, output: Float)
+    external fun nativeMusicDiagnostics(): LongArray
+    external fun nativeResetMusicDiagnostics()
+    external fun nativeCaptureOverrun()
+    external fun nativeMusicStats(): IntArray
+    external fun nativeMusicEq(enabled: Boolean, pre: Double, output: Double, bands: DoubleArray,
+                               irRate: Int, left: FloatArray, right: FloatArray, rate: Int): Boolean
     external fun nativeUnloadWav()
     external fun nativeWavPlay()
     external fun nativeWavPause()
-    external fun nativeWavSeek(positionSec: Double)
     external fun nativeGetWavDurationSec(): Double
     external fun nativeGetWavPositionSec(): Double
     external fun nativeIsWavPlaying(): Boolean
@@ -516,12 +525,9 @@ class NativeEngine private constructor() {
     fun getRecordingDurationSec(): Double = nativeGetRecordingDurationSec()
 
     // WAV playback wrappers
-    fun loadWav(file: File): Boolean = nativeLoadWav(file.absolutePath)
-    fun loadWav(path: String): Boolean = nativeLoadWav(path)
     fun unloadWav() = nativeUnloadWav()
     fun wavPlay() = nativeWavPlay()
     fun wavPause() = nativeWavPause()
-    fun wavSeek(positionSec: Double) = nativeWavSeek(positionSec)
     fun getWavDurationSec(): Double = nativeGetWavDurationSec()
     fun getWavPositionSec(): Double = nativeGetWavPositionSec()
     fun isWavPlaying(): Boolean = nativeIsWavPlaying()
