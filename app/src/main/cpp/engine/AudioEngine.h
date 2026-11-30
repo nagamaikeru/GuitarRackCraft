@@ -168,7 +168,7 @@ public:
     uint32_t sourceBuffered() const { return inputQueue_.available(); }
     uint64_t starvations() const { return telemetry_.starved.load(); }
     void setMusicGains(float inputDb, float outputDb);
-    std::array<int64_t,32> diagnostics() const;
+    std::array<int64_t,46> diagnostics() const;
     void resetDiagnostics();
     void noteCaptureOverrun() { telemetry_.overrun.fetch_add(1, std::memory_order_relaxed); }
 
