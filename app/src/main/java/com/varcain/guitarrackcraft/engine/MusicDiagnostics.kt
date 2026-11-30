@@ -32,6 +32,24 @@ internal object MusicDiagnostics {
     @Volatile var capture="inactive"
         private set
 
+    @Volatile private var targetApp="none"
+    @Volatile private var targetMode="none"
+    private fun appLabel(pkg: String)=when(pkg) {
+        "com.apple.android.music" -> "Apple Music"
+        "com.google.android.youtube" -> "YouTube"
+        "com.google.android.apps.youtube.music" -> "YouTube Music"
+        else -> "other"
+    }
+    fun target(pkg: String, privileged: Boolean) {
+        targetApp=appLabel(pkg)
+        targetMode=if(privileged) "shizuku" else "standard"
+        event("capture_target","app=$targetApp mode=$targetMode")
+    }
+    fun targetStopped() {
+        event("capture_target","stopped app=$targetApp mode=$targetMode")
+        targetApp="none"; targetMode="none"
+    }
+
     private val keys=listOf(
         "processingHz","vstConfiguredHz","androidStreamHz","androidHardwareHz","vstBlockFrames",
         "androidCapacityFrames","androidBufferFrames","inputQueueFrames","outputQueueFrames",
@@ -39,7 +57,10 @@ internal object MusicDiagnostics {
         "maxVstChainUs","deadlineMisses","routeXRuns","underrunEvents","captureOverruns","starvedFrames",
         "inputClippedSamples","outputClippedSamples","vstErrors","nonFiniteOutputSamples","producerBackpressure",
         "lateAndroidCallbacks","prefetchFrames","engineError","renderNice","ringCapacityFrames",
-        "clippedInputBlocks","clippedOutputCallbacks"
+        "clippedInputBlocks","clippedOutputCallbacks",
+        "chainBypass","wavBypassChain","nativePlaying","nativeRouteMuted","nativeLoaded",
+        "renderedFrames","processedBlocks","bypassBlocks","deliveredFrames",
+        "prePluginPeakMicro","postPluginPeakMicro","deliveredPeakMicro","pluginDifferencePeakMicro","outputCallbacks"
     )
 
     fun source(format: String, rate: Int, pcm: String) {
@@ -62,7 +83,16 @@ internal object MusicDiagnostics {
     fun now(): JSONObject {
         val nums=if(EngineInitHelper.initialized) NativeEngine.getInstance().nativeMusicDiagnostics() else LongArray(keys.size)
         val snapshot=JSONObject()
-        for(i in keys.indices) snapshot.put(keys[i],nums.getOrElse(i){0})
+        for(i in keys.indices) snapshot.put(keys[i],nums.getOrElse(i){-1})
+        snapshot.put("nativeTelemetryFields",nums.size)
+        snapshot.put("targetApp",targetApp).put("targetMode",targetMode)
+        snapshot.put("deviceManufacturer",android.os.Build.MANUFACTURER)
+            .put("deviceModel",android.os.Build.MODEL).put("androidSdk",android.os.Build.VERSION.SDK_INT)
+        snapshot.put("engineInitialized",EngineInitHelper.initialized)
+        if(EngineInitHelper.initialized) {
+            val native=NativeEngine.getInstance()
+            snapshot.put("rackPluginCount",runCatching { native.nativeGetRackSize() }.getOrDefault(-1))
+        }
         val budget=if(nums[0]>0) nums[4]*1_000_000.0/nums[0] else 0.0
         snapshot.put("averageRenderLoadPct",if(budget>0) nums[11]*100/budget else 0)
         snapshot.put("maxRenderLoadPct",if(budget>0) nums[12]*100/budget else 0)
@@ -78,7 +108,7 @@ internal object MusicDiagnostics {
             history.add(JSONObject().put("ms",SystemClock.elapsedRealtime()-monoStart).put("kind",kind).put("data",payload))
         }
     }
-    // Events accept technical labels only. Callers supply no package, filename, address, stack trace or PCM.
+    // Events accept technical labels only. Target app is an allowlisted label; no filenames, addresses, stack traces or PCM.
     fun event(kind: String,value: String) {
         if(recording) add(kind,JSONObject().put("value",value))
     }
@@ -106,7 +136,7 @@ internal object MusicDiagnostics {
     }
     fun export(): String {
         val records=synchronized(lock) { Triple(wallStart,dropped,history.toList()) }
-        return JSONObject().put("version",1).put("startedUnixMs",records.first)
+        return JSONObject().put("version",2).put("startedUnixMs",records.first)
             .put("expiredRecords",records.second).put("events",JSONArray(records.third))
             .put("current",now()).toString(2)
     }
