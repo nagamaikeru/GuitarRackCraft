@@ -181,12 +181,16 @@ void AudioEngine::render() {
             inputOvers+=(left>1)+(right>1);
         }
         inputPeakLevel_=inPeak;
+        telemetry_.prePluginPeak.store(inPeak,std::memory_order_relaxed);
         if (inputOvers) {
             inputClipping_=true;
             telemetry_.inputClips.fetch_add(inputOvers,std::memory_order_relaxed);
             telemetry_.clippedInputBlocks.fetch_add(1,std::memory_order_relaxed);
         }
-        if (chainBypass_ || wavBypassChain_) { outL=l; outR=r; }
+        if (chainBypass_ || wavBypassChain_) {
+            outL=l; outR=r;
+            telemetry_.bypassBlocks.fetch_add(1,std::memory_order_relaxed);
+        }
         else {
             const auto vstStart=std::chrono::steady_clock::now();
             const bool ok=chain_.processMusic(in,out,kMusicBlock);
@@ -198,6 +202,15 @@ void AudioEngine::render() {
                 break;
             }
         }
+        float postPeak=0, difference=0;
+        for (uint32_t i=0;i<n;i++) {
+            if (std::isfinite(outL[i])) { postPeak=std::max(postPeak,std::abs(outL[i])); difference=std::max(difference,std::abs(outL[i]-l[i])); }
+            if (std::isfinite(outR[i])) { postPeak=std::max(postPeak,std::abs(outR[i])); difference=std::max(difference,std::abs(outR[i]-r[i])); }
+        }
+        telemetry_.postPluginPeak.store(postPeak,std::memory_order_relaxed);
+        telemetry_.pluginDifferencePeak.store(difference,std::memory_order_relaxed);
+        telemetry_.processedBlocks.store(telemetry_.vst.count.load(std::memory_order_relaxed),std::memory_order_relaxed);
+        telemetry_.renderedFrames.fetch_add(n,std::memory_order_relaxed);
         std::unique_ptr<HeadphoneEq> previous;
         {
             std::unique_lock lock(eqMutex_,std::try_to_lock);
@@ -225,9 +238,11 @@ void AudioEngine::render() {
 oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* stream,void* buffer,int32_t frames) {
     if (frames<=0) return oboe::DataCallbackResult::Continue;
     auto* dst=static_cast<float*>(buffer);
+    telemetry_.callbacks.fetch_add(1,std::memory_order_relaxed);
     readers_.fetch_add(1);
     if (!serving_ || !isRunning_ || endpoint_.load()!=stream || routeMuted_) {
         std::fill_n(dst,2u*frames,0.0f);
+        telemetry_.deliveredPeak.store(0,std::memory_order_relaxed);
     } else {
         uint32_t got=0;
         if (playing_) {
@@ -284,6 +299,11 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* stream,voi
         }
         if (got) envelope_.apply(dst,got,true);
         if (got<static_cast<uint32_t>(frames)) envelope_.apply(dst+2*got,frames-got,false);
+        float delivered=0;
+        for (uint32_t i=0;i<2u*static_cast<uint32_t>(frames);i++)
+            if (std::isfinite(dst[i])) delivered=std::max(delivered,std::abs(dst[i]));
+        telemetry_.deliveredPeak.store(delivered,std::memory_order_relaxed);
+        telemetry_.deliveredFrames.fetch_add(got,std::memory_order_relaxed);
     }
     readers_.fetch_sub(1);
     return oboe::DataCallbackResult::Continue;
@@ -371,9 +391,12 @@ void AudioEngine::setMusicGains(float inputDb,float outputDb) {
     if (std::isfinite(outputDb)) outputGain_=SmoothGain::fromDb(std::clamp(outputDb,-30.0f,12.0f));
 }
 
-std::array<int64_t,32> AudioEngine::diagnostics() const {
+std::array<int64_t,46> AudioEngine::diagnostics() const {
     const int rate=static_cast<int>(sampleRate_.load());
     const auto& t=telemetry_;
+    const auto peakMicro=[](float v)->int64_t {
+        return std::isfinite(v) ? static_cast<int64_t>(std::clamp(v,0.0f,1000000.0f)*1000000.0) : -1;
+    };
     return {
         rate, vstRate_, streamRate_, hardwareRate_, kMusicBlock, androidCapacity_, androidBuffer_,
         inputQueue_.available(), outputQueue_.available(), MusicTelemetry::minimum(t.inputMin),
@@ -386,7 +409,12 @@ std::array<int64_t,32> AudioEngine::diagnostics() const {
         static_cast<int64_t>(t.vstErrors.load()), static_cast<int64_t>(t.invalidOutput.load()),
         static_cast<int64_t>(t.producerWaits.load()), static_cast<int64_t>(t.callbackLate.load()),
         warmupFrames_, error_, t.scheduleNice, kQueueCapacity,
-        static_cast<int64_t>(t.clippedInputBlocks.load()), static_cast<int64_t>(t.clippedOutputCallbacks.load())
+        static_cast<int64_t>(t.clippedInputBlocks.load()), static_cast<int64_t>(t.clippedOutputCallbacks.load()),
+        chainBypass_.load(), wavBypassChain_.load(), playing_.load(), routeMuted_.load(), loaded_.load(),
+        static_cast<int64_t>(t.renderedFrames.load()), static_cast<int64_t>(t.processedBlocks.load()),
+        static_cast<int64_t>(t.bypassBlocks.load()), static_cast<int64_t>(t.deliveredFrames.load()),
+        peakMicro(t.prePluginPeak.load()), peakMicro(t.postPluginPeak.load()), peakMicro(t.deliveredPeak.load()),
+        peakMicro(t.pluginDifferencePeak.load()), static_cast<int64_t>(t.callbacks.load())
     };
 }
 void AudioEngine::resetDiagnostics() {
