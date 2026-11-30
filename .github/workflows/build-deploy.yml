@@ -212,15 +212,27 @@ jobs:
           name: guitarrackcraft-vst-${{ inputs.version_name }}-apk
           path: ${{ steps.artifacts.outputs.apk }}
 
-      # ── 10. GitHub Release ───────────────────────────────────────────────
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
-        with:
-          tag_name: v${{ inputs.version_name }}
-          name: Guitar RackCraft v${{ inputs.version_name }}
-          files: ${{ steps.artifacts.outputs.apk }}
-          prerelease: ${{ contains(inputs.version_name, 'beta') || contains(inputs.version_name, 'alpha') || contains(inputs.version_name, 'rc') }}
-          generate_release_notes: true
+      # Prepare the exact signed assets before publishing the release.
+      - name: Verify APK signer and generate release deltas
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK: ${{ steps.artifacts.outputs.apk }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          VERSION_NAME: ${{ inputs.version_name }}
+          CERT_SHA256: ${{ vars.MUSIC_UPDATE_CERT_SHA256 }}
+        run: |
+          build_tools="$ANDROID_SDK_ROOT/build-tools/34.0.0"
+          python3 tools/music_release.py --apk "$APK" --output build/music-release \
+            --code "$VERSION_CODE" --name "$VERSION_NAME" --cert "$CERT_SHA256" \
+            --apksigner "$build_tools/apksigner" --aapt "$build_tools/aapt"
+
+      - name: Publish Music Stereo release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ inputs.version_name }}
+        run: |
+          gh release create "music-v$VERSION_NAME" build/music-release/* \
+            --target "$GITHUB_SHA" --title "Guitar RackCraft Music Stereo $VERSION_NAME" --generate-notes
 
       # ── 11. Cleanup ──────────────────────────────────────────────────────
       - name: Remove upload keystore

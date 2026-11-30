@@ -72,6 +72,51 @@ jobs:
           make -j$(nproc)
           ctest --output-on-failure
 
+  apk-delta:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - name: Check whether the head commit changes the delta generator
+        id: delta
+        run: |
+          if ! git diff --quiet HEAD^2^ HEAD^2 -- tools/apk_delta.py tools/music_release.py; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download the two existing full APKs
+        if: steps.delta.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 46316206261 --pattern 'MusicStereo-APK-*' --dir /tmp/grc-apk-old
+          gh run download 46418192120 --pattern 'MusicStereo-APK-*' --dir /tmp/grc-apk-new
+      - name: Restore the newer signed APK and verify it byte for byte
+        if: steps.delta.outputs.changed == 'true'
+        run: |
+          old=$(find /tmp/grc-apk-old -name '*.apk' -print -quit)
+          new=$(find /tmp/grc-apk-new -name '*.apk' -print -quit)
+          signer=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -1)
+          test -n "$old" && test -n "$new" && test -n "$signer"
+          mkdir -p build/delta-report
+          python3 tools/apk_delta.py benchmark "$old" "$new" /tmp/grc-benchmark.grcdelta --keep-restored | tee build/delta-report/benchmark.json
+          cmp "$new" /tmp/grc-benchmark.restored.apk
+          "$signer" verify --print-certs "$old" | tee build/delta-report/old-signature.txt
+          "$signer" verify --print-certs "$new" | tee build/delta-report/new-signature.txt
+          "$signer" verify /tmp/grc-benchmark.restored.apk
+          cat build/delta-report/benchmark.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: steps.delta.outputs.changed == 'true'
+        with:
+          name: APK-delta-benchmark
+          path: build/delta-report/
+          if-no-files-found: error
+
   components:
     needs: test-x11
     uses: ./.github/workflows/components.yml
