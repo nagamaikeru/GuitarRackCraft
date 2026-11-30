@@ -19,6 +19,7 @@
 
 package com.varcain.guitarrackcraft
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
