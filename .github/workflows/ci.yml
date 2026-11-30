@@ -25,7 +25,7 @@ name: CI
 
 on:
   push:
-    branches: [music-stereo, music-stability]
+    branches: [music-stereo, music-stability, music-live-fix]
     paths:
       - 'MusicStereo.patch'
       - '3rd_party/patches/**'
