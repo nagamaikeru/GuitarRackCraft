@@ -86,7 +86,7 @@ jobs:
       - name: Check whether the head commit changes the delta generator
         id: delta
         run: |
-          if ! git diff --quiet HEAD^2^ HEAD^2 -- tools/apk_delta.py tools/music_release.py; then
+          if ! git diff --quiet HEAD^2^ HEAD^2 -- tools/apk_delta.py; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Download the two existing full APKs

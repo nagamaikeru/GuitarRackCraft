@@ -15,12 +15,20 @@ PACKAGE = "com.varcain.guitarrackcraft.musicstereo"
 MANIFEST = "music-update.json"
 
 
-def info(file, signer_tool):
-    result = subprocess.check_output([signer_tool, "verify", "--print-certs", str(file)], text=True)
-    signers = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([a-f0-9]{64})$", result, re.MULTILINE)
+def certificate_fingerprint(result):
+    # Older apksigner emits "Signer #1 ..."; newer builds label signatures
+    # by APK signing scheme. Require one identity across every reported scheme.
+    signers = {value.lower() for value in re.findall(
+        r"^(?:Signer #\d+|V\d+(?:\.\d+)? Signer(?: #\d+)?):? certificate SHA-256 digest:\s+([a-fA-F0-9]{64})$",
+        result, re.MULTILINE)}
     if len(signers) != 1:
         raise ValueError("expected exactly one verified APK signer")
-    return signers[0]
+    return signers.pop()
+
+
+def info(file, signer_tool):
+    result = subprocess.check_output([signer_tool, "verify", "--print-certs", str(file)], text=True)
+    return certificate_fingerprint(result)
 
 
 def apk_version(file, aapt):

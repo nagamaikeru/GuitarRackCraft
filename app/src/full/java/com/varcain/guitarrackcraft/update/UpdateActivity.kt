@@ -82,10 +82,15 @@ class UpdateActivity : Activity() {
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 plan = found
+                useFull = found?.let {
+                    val hash = it.release.full.sha256
+                    val partial = File(MusicUpdates.directory(this), "$hash.part")
+                    it.patch != null && partial.length() > 0
+                } == true
                 if (found == null) status.text = "This installation is up to date"
                 else {
                     val release = found.release
-                    val patch = found.patch?.asset
+                    val patch = found.patch?.asset.takeUnless { useFull }
                     status.text = "Version ${release.name} available"
                     details.text = buildString {
                         appendLine(if (patch == null) "Full APK · ${size(release.full.bytes)}"
