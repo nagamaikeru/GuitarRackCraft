@@ -8,6 +8,18 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class MusicInputTest {
+    @Test fun confirmedSessionSurvivesOnlyShortUnambiguousGaps() {
+        val held=setOf(7)
+        assertTrue(canRetainConfirmedSession(held,emptySet(),true,true,0))
+        assertTrue(canRetainConfirmedSession(held,held,true,true,2500))
+        assertFalse(canRetainConfirmedSession(held,held,true,true,2501))
+        assertFalse(canRetainConfirmedSession(held,setOf(8),true,true,200))
+        assertFalse(canRetainConfirmedSession(held,setOf(7,8),true,true,200))
+        assertFalse(canRetainConfirmedSession(held,emptySet(),false,true,200))
+        assertFalse(canRetainConfirmedSession(held,emptySet(),true,false,200))
+        assertFalse(canRetainConfirmedSession(emptySet(),emptySet(),true,true,200))
+    }
+
     @Test fun captureRotationAlignmentAndPcm16Channels() {
         assertEquals(listOf(2,3,0,1),CaptureFormats.order(2))
         assertFalse(CaptureFormats.aligned(-2,8))

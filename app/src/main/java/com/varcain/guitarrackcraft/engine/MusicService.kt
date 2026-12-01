@@ -149,8 +149,8 @@ class MusicService : Service() {
     private fun lostRoute() {
         if(!active) return
         routeGeneration.incrementAndGet()
-        NativeEngine.getInstance().nativeMusicRoute(-1)
         capture?.routeAvailable=false
+        NativeEngine.getInstance().nativeMusicRoute(-1)
         waiting=true; status="Waiting for the selected headphones"
         MusicDiagnostics.route("output lost")
         update()
@@ -184,7 +184,8 @@ class MusicService : Service() {
             if(isForeground) {
                 val stats=NativeEngine.getInstance().nativeMusicStats()
                 if(stats[0]==1) { status="VST stopped responding. Reopen the plugin and reload the source"; WavPlayer.pauseNative() }
-                if(!AudioEngine.isRunning() && !waiting && (WavPlayer.wantPlay || capture!=null)) lostRoute()
+                // Waiting for initial session verification intentionally has no live output yet.
+                if(!AudioEngine.isRunning() && !waiting && (WavPlayer.wantPlay || capture?.monitoring==true)) lostRoute()
                 if(waiting) tryRoute()
                 if(capture==null && WavPlayer.wantPlay && WavPlayer.finished() && !waiting) {
                     if(WavPlayer.repeat) WavPlayer.seek(0.0)
