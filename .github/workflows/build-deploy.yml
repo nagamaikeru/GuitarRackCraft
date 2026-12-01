@@ -27,6 +27,20 @@
 name: Build & Deploy
 
 on:
+  workflow_call:
+    inputs:
+      version_name:
+        required: true
+        type: string
+      version_code:
+        required: true
+        type: string
+      create_github_release:
+        required: true
+        type: boolean
+      upload_to_play_store:
+        required: true
+        type: boolean
   workflow_dispatch:
     inputs:
       version_name:
