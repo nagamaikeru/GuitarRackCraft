@@ -1,0 +1,50 @@
+name: Madeira VST3 Probe
+on:
+  push:
+    branches: [madeira-vst3-probe]
+    paths:
+      - 'madeira_probe/**'
+      - '.github/workflows/madeira-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch only the pinned VST3 SDK
+        run: git submodule update --init --recursive vsthost_lib/external/vst3sdk
+      - name: Install Windows x64 cross compiler
+        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64
+      - name: Build probe using existing GuitarRackCraft SDK source list
+        run: |
+          cp madeira_probe/probe.cpp vsthost_lib/external/vst_host_vst3/vst3_host.cpp
+          bash vsthost_lib/scripts/build-vst3-host.sh
+          mkdir -p dist/MadeiraVST
+          cp vsthost_lib/src/main/assets/vst3_host.exe dist/MadeiraVST/madeira_vst3_probe.exe
+          cp madeira_probe/README.md dist/MadeiraVST/README.md
+          x86_64-w64-mingw32-objdump -f dist/MadeiraVST/madeira_vst3_probe.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MadeiraVST-probe-x64
+          path: dist/MadeiraVST/
+          if-no-files-found: error
+  smoke-test:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: MadeiraVST-probe-x64
+          path: probe
+      - name: Windows execution and file logging
+        shell: pwsh
+        run: |
+          & .\probe\madeira_vst3_probe.exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "probe failed" }
+          if (!(Select-String -Path .\probe\probe.log -Pattern SELF_TEST_OK)) { throw "missing log marker" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MadeiraVST-windows-smoke-log
+          path: probe/probe.log
