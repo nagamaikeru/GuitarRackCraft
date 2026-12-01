@@ -167,7 +167,7 @@ class MusicSettingsActivity : Activity() {
             report(if(MusicService.confirmOriginalSilent()) "Confirmation received. Checking capture and session again." else "Start capture and wait for the original audio check first.")
         }
         button("Original still audible") {
-            report(if(MusicService.reportOriginalAudible()) "Stopping capture and restoring original audio." else "No active original audio check.")
+            report(if(MusicService.reportOriginalAudible()) "Checking suppression again. If original audio remains audible, tap again to stop capture and restore it." else "No active original audio check.")
         }
         button("Stop capture and restore original audio") { MusicService.stop(this) }
     }

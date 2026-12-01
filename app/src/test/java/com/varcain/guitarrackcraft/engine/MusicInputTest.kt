@@ -8,16 +8,33 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class MusicInputTest {
-    @Test fun confirmedSessionSurvivesOnlyShortUnambiguousGaps() {
-        val held=setOf(7)
-        assertTrue(canRetainConfirmedSession(held,emptySet(),true,true,0))
-        assertTrue(canRetainConfirmedSession(held,held,true,true,2500))
-        assertFalse(canRetainConfirmedSession(held,held,true,true,2501))
-        assertFalse(canRetainConfirmedSession(held,setOf(8),true,true,200))
-        assertFalse(canRetainConfirmedSession(held,setOf(7,8),true,true,200))
-        assertFalse(canRetainConfirmedSession(held,emptySet(),false,true,200))
-        assertFalse(canRetainConfirmedSession(held,emptySet(),true,false,200))
-        assertFalse(canRetainConfirmedSession(emptySet(),emptySet(),true,true,200))
+    @Test fun confirmedSessionSurvivesPausedPlayersAndObservedTrackGaps() {
+        val held=setOf(136041)
+        val empty=emptySet<Int>()
+        assertTrue(canRetainConfirmedSession(held,empty,empty,true,true,3190))
+        assertTrue(canRetainConfirmedSession(held,empty,empty,true,true,8337))
+        assertTrue(canRetainConfirmedSession(held,empty,empty,true,true,15000))
+        assertFalse(canRetainConfirmedSession(held,empty,empty,true,true,15001))
+        assertTrue(canRetainConfirmedSession(held,empty,held,true,true,120000))
+        assertTrue(canRetainConfirmedSession(held,held,held,true,true,120001))
+        assertFalse(canRetainConfirmedSession(held,setOf(8),held+8,true,true,200))
+        assertFalse(canRetainConfirmedSession(held,held+8,held+8,true,true,200))
+        assertFalse(canRetainConfirmedSession(held,empty,held,false,true,200))
+        assertFalse(canRetainConfirmedSession(held,empty,held,true,false,200))
+        assertFalse(canRetainConfirmedSession(empty,empty,empty,true,true,200))
+    }
+
+    @Test fun inspectorSeparatesStartedAndInactiveAndRejectsReleasedOrOtherUid() {
+        val lines=listOf(
+            "AudioPlaybackConfiguration piid:1 u/pid:10123/37 state:paused sessionId:7",
+            "AudioPlaybackConfiguration piid:2 u/pid:10123/37 state:started sessionId:7",
+            "AudioPlaybackConfiguration piid:3 u/pid:10123/37 state:paused sessionId:8",
+            "AudioPlaybackConfiguration piid:4 u/pid:10123/37 state:stopped sessionId:9",
+            "AudioPlaybackConfiguration piid:5 u/pid:10123/37 state:released sessionId:10",
+            "AudioPlaybackConfiguration piid:6 u/pid:10124/37 state:started sessionId:11",
+            "log AudioPlaybackConfiguration piid:7 u/pid:10123/37 state:started sessionId:12")
+        assertArrayEquals(intArrayOf(7,-8,-9),SessionInspector.parseSnapshot(lines.asSequence(),10123))
+        assertArrayEquals(intArrayOf(7),SessionInspector.parse(lines.asSequence(),10123))
     }
 
     @Test fun captureRotationAlignmentAndPcm16Channels() {
