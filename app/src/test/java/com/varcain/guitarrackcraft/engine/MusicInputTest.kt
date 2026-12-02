@@ -37,6 +37,26 @@ class MusicInputTest {
         assertArrayEquals(intArrayOf(7),SessionInspector.parse(lines.asSequence(),10123))
     }
 
+    @Test fun sameSessionDoesNotTransferConfirmationToReplacementPlayerOrDevice() {
+        val original=setOf("141273|17|9|48000|3")
+        assertTrue(sameConfirmedTopology(true,original,original))
+        assertFalse(sameConfirmedTopology(true,original,setOf("141273|18|9|48000|3")))
+        assertFalse(sameConfirmedTopology(true,original,setOf("141273|17|12|48000|3")))
+        assertFalse(sameConfirmedTopology(true,original,setOf("141273|17|9|44100|3")))
+        assertFalse(sameConfirmedTopology(true,original,emptySet()))
+        assertFalse(sameConfirmedTopology(true,emptySet(),emptySet()))
+        assertTrue(sameConfirmedTopology(false,emptySet(),emptySet()))
+    }
+
+    @Test fun playerSnapshotIncludesDeviceAndFormatAndOnlyTargetUid() {
+        val rows=sequenceOf(
+            "AudioPlaybackConfiguration piid:17 deviceIds:[9, 4] type:android.media.AudioTrack u/pid:10123/37 state:started sessionId:141273 FormatInfo{channelMask=0x3, sampleRate=48000}",
+            "AudioPlaybackConfiguration piid:18 deviceId:9 type:android.media.AudioTrack u/pid:10123/37 state:paused sessionId:141273 FormatInfo{channelMask=0x3, sampleRate=48000}",
+            "AudioPlaybackConfiguration piid:19 deviceId:9 u/pid:10124/38 state:started sessionId:141273",
+            "log AudioPlaybackConfiguration piid:20 u/pid:10123/37 state:started sessionId:141273")
+        assertEquals(listOf("-141273|18|9|48000|3","141273|17|4,9|48000|3"),SessionInspector.parsePlayers(rows,10123))
+    }
+
     @Test fun captureRotationAlignmentAndPcm16Channels() {
         assertEquals(listOf(2,3,0,1),CaptureFormats.order(2))
         assertFalse(CaptureFormats.aligned(-2,8))

@@ -15,6 +15,10 @@ internal object MusicDiagnostics {
     private val executor=Executors.newSingleThreadScheduledExecutor { r -> Thread(r,"Music diagnostics") }
     private val lock=Any()
     private val history=ArrayDeque<JSONObject>()
+    // Keep state changes and errors independently of the high-volume PCM/snapshot ring.
+    private val criticalHistory=ArrayDeque<JSONObject>()
+    private var criticalDropped=0L
+    private val periodicKinds=setOf("sample","capture_pcm","capture_sessions")
     private var sampler: ScheduledFuture<*>?=null
     private var wallStart=0L
     private var monoStart=0L
@@ -105,7 +109,13 @@ internal object MusicDiagnostics {
         synchronized(lock) {
             if(!recording) return
             if(history.size>=6000) { history.removeFirst(); dropped++ }
-            history.add(JSONObject().put("ms",SystemClock.elapsedRealtime()-monoStart).put("kind",kind).put("data",payload))
+            val record=JSONObject().put("ms",SystemClock.elapsedRealtime()-monoStart).put("kind",kind).put("data",payload)
+            history.add(record)
+            if(kind !in periodicKinds || (kind=="capture_sessions" &&
+                    !payload.optString("value").startsWith("verifiedCount="))) {
+                if(criticalHistory.size>=3000) { criticalHistory.removeFirst(); criticalDropped++ }
+                criticalHistory.add(record)
+            }
         }
     }
     // Events accept technical labels only. Target app is an allowlisted label; no filenames, addresses, stack traces or PCM.
@@ -115,10 +125,10 @@ internal object MusicDiagnostics {
     fun start() {
         synchronized(lock) {
             if(recording) return
-            history.clear(); dropped=0
+            history.clear(); dropped=0; criticalHistory.clear(); criticalDropped=0
             wallStart=System.currentTimeMillis(); monoStart=SystemClock.elapsedRealtime()
             recording=true
-            sampler=executor.scheduleWithFixedDelay({ runCatching { add("sample",now()) } },0,500,TimeUnit.MILLISECONDS)
+            sampler=executor.scheduleWithFixedDelay({ runCatching { add("sample",now()) } },0,1000,TimeUnit.MILLISECONDS)
         }
         event("recording","started")
     }
@@ -135,9 +145,11 @@ internal object MusicDiagnostics {
         event("statistics","reset")
     }
     fun export(): String {
-        val records=synchronized(lock) { Triple(wallStart,dropped,history.toList()) }
-        return JSONObject().put("version",2).put("startedUnixMs",records.first)
-            .put("expiredRecords",records.second).put("events",JSONArray(records.third))
-            .put("current",now()).toString(2)
+        val exported=synchronized(lock) {
+            JSONObject().put("version",3).put("startedUnixMs",wallStart)
+                .put("expiredRecords",dropped).put("events",JSONArray(history.toList()))
+                .put("expiredCriticalRecords",criticalDropped).put("criticalEvents",JSONArray(criticalHistory.toList()))
+        }
+        return exported.put("current",now()).toString(2)
     }
 }

@@ -23,6 +23,11 @@ internal fun canRetainConfirmedSession(held: Set<Int>, verified: Set<Int>, known
         (verified.isEmpty() || verified==held) &&
         (known.containsAll(held) || elapsedMs<=15000L)
 
+// A session may survive a player replacement. Confirmations belong to the
+// active player/device/format identity, not to a session number alone.
+internal fun sameConfirmedTopology(privileged: Boolean, held: Set<String>, active: Set<String>): Boolean =
+    !privileged || (held.isNotEmpty() && held==active)
+
 internal class LiveInput(private val ctx: Context, private val projection: MediaProjection,
                          private val pkg: String, private val privileged: Boolean, private val preferredFormat: Int,
                          private val message: (String)->Unit, private val terminated: (String)->Unit) {
@@ -31,7 +36,8 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
     private val capture=Executors.newSingleThreadExecutor { r -> Thread(r,"Playback capture") }
     private val sessions=Executors.newSingleThreadScheduledExecutor()
     private val main=Handler(Looper.getMainLooper())
-    private data class Sessions(val ids: Set<Int>, val inspected: Long, val known: Set<Int> = ids)
+    private data class Sessions(val ids: Set<Int>, val inspected: Long, val known: Set<Int> = ids,
+                                val activePlayers: Set<String> = emptySet(), val knownPlayers: Set<String> = emptySet())
     private data class HeldEffect(val fx: DynamicsProcessing, val gains: FloatArray, val enabled: Boolean)
     @Volatile private var observed=Sessions(emptySet(),0L)
     private val routeEpoch=AtomicLong()
@@ -118,7 +124,7 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
             check(shizukuReady()) { "Start Shizuku with wireless debugging and grant permission" }
             Shizuku.addBinderDeadListener(dead)
             args=Shizuku.UserServiceArgs(ComponentName(ctx,SessionInspector::class.java))
-                .processNameSuffix("music_sessions_v2").daemon(false).version(2)
+                .processNameSuffix("music_sessions_v3").daemon(false).version(3)
             Shizuku.bindUserService(requireNotNull(args),connection)
             var disconnectedAt=0L
             var lastRebind=SystemClock.elapsedRealtime()
@@ -147,15 +153,24 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                         }
                         return@scheduleWithFixedDelay
                     }
-                    val entries=service.sessionSnapshot(uid)
-                    val next=entries.filter { it>0 }.toSet()
-                    val known=entries.filter { it!=0 && it!=Int.MIN_VALUE }.map { kotlin.math.abs(it) }.toSet()
+                    val entries=service.playerSnapshot(uid).mapNotNull { row ->
+                        val sep=row.indexOf('|')
+                        if(sep<=0) null else row.substring(0,sep).toIntOrNull()?.let { id ->
+                            if(id==0 || id==Int.MIN_VALUE) null else id to (kotlin.math.abs(id).toString()+row.substring(sep))
+                        }
+                    }
+                    val next=entries.filter { it.first>0 }.map { it.first }.toSet()
+                    val known=entries.map { kotlin.math.abs(it.first) }.toSet()
+                    val activePlayers=entries.filter { it.first>0 }.map { it.second }.toSet()
+                    val knownPlayers=entries.map { it.second }.toSet()
                     disconnectedAt=0L
                     if(on.get() && api===service) {
                         val previous=observed
-                        observed=Sessions(next,SystemClock.elapsedRealtime(),known)
+                        observed=Sessions(next,SystemClock.elapsedRealtime(),known,activePlayers,knownPlayers)
                         if(previous.ids!=next || previous.known!=known)
                             MusicDiagnostics.event("capture_session_change","old=${previous.ids.sorted()} new=${next.sorted()} known=${known.sorted()}")
+                        if(previous.activePlayers!=activePlayers || previous.knownPlayers!=knownPlayers)
+                            MusicDiagnostics.event("capture_player_change","old=${previous.activePlayers.sorted()} new=${activePlayers.sorted()} known=${knownPlayers.sorted()}")
                     }
                 } catch(e: Exception) {
                     if(on.get()) {
@@ -181,6 +196,9 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
         var rec: AudioRecord?=null
         val effects=mutableMapOf<Int,HeldEffect>()
         var gapStarted=-1L
+        var heldPlayers=emptySet<String>()
+        var disappeared=false
+        fun topologyMatches(): Boolean = sameConfirmedTopology(privileged,heldPlayers,observed.activePlayers)
         var activeRouteEpoch=routeEpoch.get()
         monitoring=false
         var muteSequence=0L
@@ -192,6 +210,7 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
         var lastWaitReason=""
         fun releaseEffects() {
             muteTicket=0L; confirmedTicket=0L; retryTicket.set(0L); confirmationStarted=0L; gapStarted=-1L; muteSettled=false
+            heldPlayers=emptySet(); disappeared=false
             for(e in effects.values) {
                 runCatching {
                     if(e.fx.hasControl()) {
@@ -284,7 +303,7 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
             var windowPeak=0f
             var windowSquares=0.0
             fun reportWindow(now: Long) {
-                if(now-reportAt<1000) return
+                if(now-reportAt<2000) return
                 val snapshot=observed
                 val fresh=!privileged || now-snapshot.inspected<=2500
                 val rms=if(windowSamples>0) kotlin.math.sqrt(windowSquares/windowSamples) else 0.0
@@ -365,6 +384,18 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     releaseEffects()
                 }
                 if(verified.isEmpty() && effects.isNotEmpty() && gapStarted<0L) gapStarted=now
+                if(privileged && gapStarted>=0L && now-observed.inspected<=2500 &&
+                    !observed.known.containsAll(effects.keys)) disappeared=true
+                // A new player or route on the same session requires a fresh suppression
+                // attachment and listener check. A fully disappeared player is not
+                // assumed to remain acoustically muted even if Android reuses its IDs.
+                if(privileged && effects.isNotEmpty() && verified.isNotEmpty() &&
+                    (!topologyMatches() || disappeared)) {
+                    if(monitoring) NativeEngine.getInstance().wavPause()
+                    monitoring=false
+                    MusicDiagnostics.event("capture_mute","player topology invalidated; old=${heldPlayers.sorted()} new=${observed.activePlayers.sorted()} disappeared=$disappeared")
+                    releaseEffects()
+                }
                 if(gapStarted>=0L) {
                     val elapsed=now-gapStarted
                     val fresh=!privileged || now-observed.inspected<=2500
@@ -400,6 +431,9 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     if(monitoring) NativeEngine.getInstance().wavPause()
                     monitoring=false; releaseEffects()
                     if(current.isNotEmpty() && signal && routeAvailable) {
+                        val attaching=observed
+                        if(privileged && (attaching.ids!=current || attaching.activePlayers.isEmpty())) continue
+                        heldPlayers=attaching.activePlayers
                         for(sid in current) {
                             if(retriedSession!=null && retriedSession!=sid) retriedSession=null
                             val fx=DynamicsProcessing(1000,sid,null)
@@ -477,12 +511,12 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     }
                     if(!effects.values.all(::verifyEffect))
                         error("Original audio suppression parameters changed. Capture stopped.")
-                    if(verifiedSessions(now)!=effects.keys) continue
+                    if(verifiedSessions(now)!=effects.keys || !topologyMatches()) continue
                     val device=MusicRoutes.find(ctx,true) ?: continue
                     EqProfiles.apply(ctx,EqProfiles.load(ctx,device),audio.sampleRate)
                     token=WavPlayer.beginLive(ctx,audio.sampleRate,device.id)
                     continueIfCancelled()
-                    if(!routeAvailable || routeEpoch.get()!=activeRouteEpoch || verifiedSessions(SystemClock.elapsedRealtime())!=effects.keys) {
+                    if(!routeAvailable || routeEpoch.get()!=activeRouteEpoch || verifiedSessions(SystemClock.elapsedRealtime())!=effects.keys || !topologyMatches()) {
                         NativeEngine.getInstance().wavPause()
                         releaseEffects()
                         continue
@@ -496,7 +530,7 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                     message("Processing · $captureFormat")
                 }
                 continueIfCancelled()
-                if(!routeAvailable || routeEpoch.get()!=activeRouteEpoch || verifiedSessions(SystemClock.elapsedRealtime())!=effects.keys) {
+                if(!routeAvailable || routeEpoch.get()!=activeRouteEpoch || verifiedSessions(SystemClock.elapsedRealtime())!=effects.keys || !topologyMatches()) {
                     NativeEngine.getInstance().wavPause()
                     monitoring=false
                     // The next iteration distinguishes a short gap from a changed session.
@@ -506,7 +540,7 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
                 pcm.position(0)
                 val deadline=SystemClock.elapsedRealtime()+750
                 WavPlayer.offer(token,pcm,frames) {
-                    if(!on.get() || !routeAvailable || routeEpoch.get()!=activeRouteEpoch || verifiedSessions(SystemClock.elapsedRealtime())!=effects.keys) false else {
+                    if(!on.get() || !routeAvailable || routeEpoch.get()!=activeRouteEpoch || verifiedSessions(SystemClock.elapsedRealtime())!=effects.keys || !topologyMatches()) false else {
                         if(SystemClock.elapsedRealtime()>=deadline) {
                             NativeEngine.getInstance().nativeCaptureOverrun()
                             MusicDiagnostics.event("capture_overrun","producer exceeded wait budget")
