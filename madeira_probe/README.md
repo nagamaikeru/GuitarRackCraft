@@ -12,3 +12,7 @@ Experimental Windows x64 executable for Madeira 0.2.0. Uses the GuitarRackCraft 
 PROBE_OK means module, factory, component, initialization and IAudioProcessor are accessible. It does NOT prove licensing, GUI or audio processing. No audio processing or fallback is implemented in this milestone. Logs flush on each step; if the process crashes, the last stage should remain on disk.
 
 Build uses GPL-3.0-or-later GuitarRackCraft host conventions; respect SDK licensing. No commercial plugin is bundled.
+
+
+## v0.1.1 diagnostic update
+Before component creation, establish the Win32 thread message queue and offer the standard IPluginFactory3 host context when supported. `exception.log` records access violations if Wine delivers them to the Windows exception observer; an empty file does not exclude a crash. The observer always continues exception search, never bypasses faults. DSP and licensing remain unverified.

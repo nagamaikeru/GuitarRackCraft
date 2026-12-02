@@ -12,6 +12,7 @@
 #include <cstring>
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include "pluginterfaces/base/funknown.h"
 #include "pluginterfaces/base/ipluginbase.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
@@ -24,6 +25,30 @@ using namespace Steinberg::Vst;
 namespace fs = std::filesystem;
 
 static std::ofstream logFile;
+static HANDLE crashFile=INVALID_HANDLE_VALUE;
+// Observe access violations only. Never skip the faulting instruction or resume execution.
+static LONG CALLBACK observeException(EXCEPTION_POINTERS* p) {
+    if (!p || !p->ExceptionRecord || !p->ContextRecord ||
+        p->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        crashFile==INVALID_HANDLE_VALUE) return EXCEPTION_CONTINUE_SEARCH;
+    const auto* e=p->ExceptionRecord;
+    const auto* c=p->ContextRecord;
+    char line[512];
+    int n=std::snprintf(line,sizeof(line),
+        "AV tid=%lu rip=%llx rsp=%llx rcx=%llx rdx=%llx r8=%llx r9=%llx operation=%llu address=%llx\n",
+        static_cast<unsigned long>(GetCurrentThreadId()),
+        static_cast<unsigned long long>(c->Rip),static_cast<unsigned long long>(c->Rsp),
+        static_cast<unsigned long long>(c->Rcx),static_cast<unsigned long long>(c->Rdx),
+        static_cast<unsigned long long>(c->R8),static_cast<unsigned long long>(c->R9),
+        static_cast<unsigned long long>(e->NumberParameters>0?e->ExceptionInformation[0]:0),
+        static_cast<unsigned long long>(e->NumberParameters>1?e->ExceptionInformation[1]:0));
+    if (n>0 && n<static_cast<int>(sizeof(line))) {
+        DWORD written=0;
+        WriteFile(crashFile,line,static_cast<DWORD>(n),&written,nullptr);
+        FlushFileBuffers(crashFile);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 static void log(const std::string& s) {
     std::cerr << "[madeira-vst3-probe] " << s << std::endl;
     if (logFile) logFile << s << std::endl;
@@ -49,6 +74,7 @@ static std::vector<fs::path> discover(const fs::path& root) {
     return hits;
 }
 static int probe(const std::string& path) {
+    HostApplication host; // lifetime extends past module destruction
     log("STAGE module_load_begin: "+path);
     std::string err;
     auto module=VST3::Hosting::Module::create(path,err);
@@ -57,6 +83,15 @@ static int probe(const std::string& path) {
     auto factory=module->getFactory();
     IPluginFactory* pf=factory.get();
     if (!pf) {log("FAIL no_factory");return 21;}
+    {
+        FUnknownPtr<IPluginFactory3> f3(pf);
+        log(std::string("factory3_available=")+(f3?"1":"0"));
+        if(f3) {
+            log("STAGE factory_host_context_begin");
+            auto hr=f3->setHostContext(&host);
+            log("factory_host_context_result="+std::to_string(hr));
+        }
+    }
     FUID cid;
     bool found=false;
     auto n=pf->countClasses();
@@ -73,7 +108,6 @@ static int probe(const std::string& path) {
     auto rc=pf->createInstance(cid,IComponent::iid,reinterpret_cast<void**>(&c));
     if(rc!=kResultOk || !c){log("FAIL component_create result="+std::to_string(rc));return 23;}
     log("STAGE component_create_ok");
-    HostApplication host;
     log("STAGE component_initialize_begin");
     rc=c->initialize(&host);
     if(rc!=kResultOk){log("FAIL component_initialize result="+std::to_string(rc));c->release();return 24;}
@@ -112,12 +146,18 @@ int main(int argc,char** argv) {
     auto dir=fs::path(exe).parent_path();
     logFile.open(dir/"probe.log",std::ios::trunc);
     if(!logFile)return 91;
-    log("Madeira VST3 probe v0.1.0");
+    log("Madeira VST3 probe v0.1.1");
     log("architecture=x86_64 pointer_bits="+std::to_string(sizeof(void*)*8));
     if(argc==2 && std::string(argv[1])=="--self-test"){log("SELF_TEST_OK");return 0;}
     auto hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     log("COM_initialize_result="+std::to_string(static_cast<long>(hr)));
     if(FAILED(hr) && hr!=RPC_E_CHANGED_MODE){log("FAIL COM");return 12;}
+    MSG msg{};
+    PeekMessageW(&msg,nullptr,0,0,PM_NOREMOVE); // create the normal Win32 thread message queue
+    log("STAGE win32_message_queue_ready");
+    crashFile=CreateFileW((dir/L"exception.log").c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    PVOID observer=AddVectoredExceptionHandler(1,observeException);
+    log(std::string("exception_observer=")+(observer&&crashFile!=INVALID_HANDLE_VALUE?"ready":"unavailable"));
     int status=99;
     try {
         std::string path;
@@ -138,6 +178,8 @@ int main(int argc,char** argv) {
         if(!path.empty()) status=probe(path);
     } catch(const std::exception& e) {log(std::string("FAIL exception: ")+e.what());status=50;}
     catch(...) {log("FAIL unknown C++ exception");status=51;}
+    if(observer)RemoveVectoredExceptionHandler(observer);
+    if(crashFile!=INVALID_HANDLE_VALUE)CloseHandle(crashFile);
     if(SUCCEEDED(hr))CoUninitialize();
     log("FINAL status="+std::to_string(status));
     if(status==0)log("PROBE_OK (load and initialize only; DSP and licensing not verified)");
