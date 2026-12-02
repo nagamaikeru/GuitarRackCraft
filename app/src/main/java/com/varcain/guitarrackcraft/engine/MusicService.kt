@@ -185,7 +185,15 @@ class MusicService : Service() {
                 val stats=NativeEngine.getInstance().nativeMusicStats()
                 if(stats[0]==1) { status="VST stopped responding. Reopen the plugin and reload the source"; WavPlayer.pauseNative() }
                 // Waiting for initial session verification intentionally has no live output yet.
-                if(!AudioEngine.isRunning() && !waiting && (WavPlayer.wantPlay || capture?.monitoring==true)) lostRoute()
+                val shouldOutput=WavPlayer.wantPlay || capture?.monitoring==true
+                if(!waiting && shouldOutput) {
+                    val reported=NativeEngine.getInstance().nativeMusicReportedDevice()
+                    if(!AudioEngine.isRunning()) lostRoute()
+                    else if(reported>0 && MusicRoutes.selectedId>0 && reported!=MusicRoutes.selectedId) {
+                        MusicDiagnostics.event("route_mismatch","expected=${MusicRoutes.selectedId} reported=$reported")
+                        lostRoute()
+                    }
+                }
                 if(waiting) tryRoute()
                 if(capture==null && WavPlayer.wantPlay && WavPlayer.finished() && !waiting) {
                     if(WavPlayer.repeat) WavPlayer.seek(0.0)

@@ -746,6 +746,10 @@ Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeMusicRoute(JNIEnv*,jo
     if (device<0) { g_ctx->audioEngine->muteRoute(); return JNI_TRUE; }
     return g_ctx->audioEngine->reopenRoute(device);
 }
+JNIEXPORT jint JNICALL
+Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeMusicReportedDevice(JNIEnv*,jobject) {
+    return g_ctx && g_ctx->audioEngine ? g_ctx->audioEngine->reportedDeviceId() : -1;
+}
 JNIEXPORT jintArray JNICALL
 Java_com_varcain_guitarrackcraft_engine_NativeEngine_nativeMusicStats(JNIEnv* env,jobject) {
     jint v[4]{};

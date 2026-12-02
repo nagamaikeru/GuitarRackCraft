@@ -409,6 +409,7 @@ class NativeEngine private constructor() {
     external fun nativeEndMusic(token: Long)
     external fun nativeMusicRoute(device: Int): Boolean
     external fun nativeMusicGains(input: Float, output: Float)
+    external fun nativeMusicReportedDevice(): Int
     external fun nativeMusicDiagnostics(): LongArray
     external fun nativeResetMusicDiagnostics()
     external fun nativeCaptureOverrun()

@@ -161,6 +161,7 @@ public:
     double getWavDurationSec() const { return duration_.load(); }
     double getWavPositionSec() const { return double(position_.load()) / sampleRate_.load(); }
     bool reopenRoute(int device);
+    int32_t reportedDeviceId() const;
     void muteRoute() { routeMuted_.store(true); }
     bool setEq(EqSpec spec, int intendedRate);
     int error() const { return error_.load(); }

@@ -45,6 +45,11 @@ int main() {
         e.onAudioReady(oboe::mockStream,out,256);
         assert(out[510]==0 && e.getWavPositionSec()==position);
         assert(e.reopenRoute(8) && e.getWavPositionSec()==position && g->configurations==configs);
+        assert(e.reportedDeviceId()==8);
+        // Simulate a changed endpoint ID while the stream still reports running.
+        oboe::mockDevice=9;
+        assert(e.reportedDeviceId()==9);
+        assert(e.reopenRoute(8) && e.reportedDeviceId()==8);
         for(int i=0;i<4;i++) e.onAudioReady(oboe::mockStream,out,256);
         assert(out[510]==0 && out[511]==.25f);
         for(int i=0;i<5;i++) e.onAudioReady(oboe::mockStream,out,256);
@@ -77,5 +82,6 @@ int main() {
     oboe::forcedRate=48000;
     assert(!e.beginMusic(9,44100,0,1,7)); assert(e.error()==2);
     e.stop();
+    assert(e.reportedDeviceId()==-1);
     std::cout<<"PASS music worker, six rates, stereo VST path, stale input, route retention, EOF and rejection\n";
 }

@@ -35,7 +35,8 @@ bool AudioEngine::start(float rate, int32_t, int32_t device, int32_t buffer) {
 
 bool AudioEngine::openAt(int rate, int device) {
     if (isRunning_ && chainRate_==rate && sampleRate_==rate && outputDeviceId_==device &&
-        androidCapacity_>=outputBufferRequest_) {
+        androidCapacity_>=outputBufferRequest_ && outputStream_ &&
+        (!device || outputStream_->getDeviceId()==device)) {
         outputStream_->setBufferSizeInFrames(outputBufferRequest_);
         androidBuffer_=outputStream_->getBufferSizeInFrames();
         return true;
@@ -369,6 +370,11 @@ AudioEngine::StreamInfo AudioEngine::getStreamInfo() const {
         info.framesPerBurst=outputStream_->getFramesPerBurst();
     }
     return info;
+}
+int32_t AudioEngine::reportedDeviceId() const {
+    std::unique_lock lock(control_, std::try_to_lock);
+    if (!lock || !outputStream_ || !isRunning_) return -1;
+    return outputStream_->getDeviceId();
 }
 double AudioEngine::getLatencyMs() const {
     std::unique_lock lock(control_, std::try_to_lock);

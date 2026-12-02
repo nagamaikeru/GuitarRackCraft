@@ -96,6 +96,8 @@ internal object MusicDiagnostics {
         if(EngineInitHelper.initialized) {
             val native=NativeEngine.getInstance()
             snapshot.put("rackPluginCount",runCatching { native.nativeGetRackSize() }.getOrDefault(-1))
+            snapshot.put("requestedOutputDeviceId",MusicRoutes.selectedId)
+            snapshot.put("reportedOutputDeviceId",runCatching { native.nativeMusicReportedDevice() }.getOrDefault(-1))
         }
         val budget=if(nums[0]>0) nums[4]*1_000_000.0/nums[0] else 0.0
         snapshot.put("averageRenderLoadPct",if(budget>0) nums[11]*100/budget else 0)
