@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package com.varcain.guitarrackcraft.engine
+
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
+import android.media.AudioRecord
+import android.os.Build
+import android.os.Process
+
+/**
+ * A UID-scoped output route, not a global capture mix. Reference design:
+ * Loundess-PEQ-RootlessJamesDSP LoopbackAudioPolicy and AOSP AudioPolicy.
+ * No privileged-capture override, root, hidden-API exemption or capture-policy mutation.
+ * Use a genuine shell package context only while executing as shell.
+ */
+internal class ExclusiveAudioPolicy(private val context: Context, private val uid: Int) : AutoCloseable {
+    private val manager=context.getSystemService(AudioManager::class.java)
+    private val policyType=Class.forName("android.media.audiopolicy.AudioPolicy")
+    private var registered: Any?=null
+    private var record: AudioRecord?=null
+    private val getUid=AudioPlaybackConfiguration::class.java.getMethod("getClientUid")
+    private val usages=setOf(AudioAttributes.USAGE_MEDIA,AudioAttributes.USAGE_GAME,AudioAttributes.USAGE_UNKNOWN)
+
+    fun sourceAllowed(pkg: String): Boolean {
+        val info=context.packageManager.getApplicationInfo(pkg,0)
+        return info.uid==uid && (ApplicationInfo::class.java
+            .getMethod("isAudioPlaybackCaptureAllowed").invoke(info) as Boolean)
+    }
+
+    // The privileged playback-config snapshot includes effective capture policy.
+    // Reject unknown/anonymized identity and any matching player which disallows capture.
+    fun permittedActiveCount(): Int {
+        val configs=manager.activePlaybackConfigurations
+        var count=0
+        for(c in configs) {
+            val owner=getUid.invoke(c) as Int
+            check(owner>=0) { "Playback identity unavailable" }
+            if(owner!=uid || c.audioAttributes.usage !in usages) continue
+            check(c.audioAttributes.allowedCapturePolicy==AudioAttributes.ALLOW_CAPTURE_BY_ALL) {
+                "Selected player does not permit capture"
+            }
+            count++
+        }
+        return count
+    }
+
+    fun open(format: CaptureFormats.Format): AudioRecord {
+        check(registered==null)
+        val ruleType=Class.forName("android.media.audiopolicy.AudioMixingRule")
+        val builderType=Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+        val builder=builderType.getConstructor().newInstance()
+        val uidRule=ruleType.getField("RULE_MATCH_UID").getInt(null)
+        val usageRule=ruleType.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
+        builderType.getMethod("addMixRule",Int::class.javaPrimitiveType,Any::class.java)
+            .invoke(builder,uidRule,uid)
+        for(usage in usages)
+            builderType.getMethod("addRule",AudioAttributes::class.java,Int::class.javaPrimitiveType)
+                .invoke(builder,AudioAttributes.Builder().setUsage(usage).build(),usageRule)
+        val rule=builderType.getMethod("build").invoke(builder)
+        val mixType=Class.forName("android.media.audiopolicy.AudioMix")
+        val mixBuilderType=Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+        val mixBuilder=mixBuilderType.getConstructor(ruleType).newInstance(rule)
+        val outFormat=AudioFormat.Builder().setSampleRate(format.rate)
+            .setEncoding(format.encoding).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build()
+        mixBuilderType.getMethod("setFormat",AudioFormat::class.java).invoke(mixBuilder,outFormat)
+        mixBuilderType.getMethod("setRouteFlags",Int::class.javaPrimitiveType)
+            .invoke(mixBuilder,mixType.getField("ROUTE_FLAG_LOOP_BACK").getInt(null))
+        val mix=requireNotNull(mixBuilderType.getMethod("build").invoke(mixBuilder))
+        val policyBuilderType=Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+        val pb=policyBuilderType.getConstructor(Context::class.java).newInstance(context)
+        policyBuilderType.getMethod("addMix",mixType).invoke(pb,mix)
+        val p=requireNotNull(policyBuilderType.getMethod("build").invoke(pb))
+        val result=manager.javaClass.getMethod("registerAudioPolicy",policyType).invoke(manager,p) as Int
+        check(result==0) { "AudioPolicy rejected: $result" }
+        registered=p
+        try {
+            val r=policyType.getMethod("createAudioRecordSink",mixType).invoke(p,mix) as? AudioRecord
+                ?: error("AudioPolicy sink unavailable")
+            record=r
+            check(r.state==AudioRecord.STATE_INITIALIZED && r.sampleRate==format.rate &&
+                r.channelCount==2 && r.audioFormat==format.encoding) { "AudioPolicy sink format mismatch" }
+            return r
+        } catch(e: Throwable) {
+            close()
+            throw e
+        }
+    }
+    override fun close() {
+        record?.let { r -> runCatching { r.stop() }; runCatching { r.release() } }
+        record=null
+        val p=registered
+        registered=null
+        if(p!=null) manager.javaClass.getMethod("unregisterAudioPolicy",policyType).invoke(manager,p)
+    }
+    companion object {
+        fun shellContext(context: Context): Context {
+            check(Build.VERSION.SDK_INT>=31 && Process.myUid()==2000)
+            val shell=context.createPackageContext("com.android.shell",0)
+            check(shell.attributionSource.uid==2000 && shell.attributionSource.packageName=="com.android.shell")
+            check(shell.checkSelfPermission("android.permission.MODIFY_AUDIO_ROUTING")==android.content.pm.PackageManager.PERMISSION_GRANTED)
+            return shell
+        }
+    }
+}

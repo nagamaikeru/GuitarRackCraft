@@ -129,6 +129,9 @@ object WavPlayer {
     internal fun pauseNative() { wantPlay=false; native.wavPause() }
     internal fun finished()=readyToken==generation.get() && eofToken==readyToken &&
         !native.isWavPlaying() && native.nativeMusicStats()[2]==0 && native.nativeMusicStats()[1]==0
+    @Synchronized internal fun releaseLive(token: Long) {
+        if(live && generation.get()==token) unload()
+    }
     @Synchronized fun unload() {
         val token=generation.incrementAndGet()
         task?.cancel(true); source=null; wantPlay=false; live=false

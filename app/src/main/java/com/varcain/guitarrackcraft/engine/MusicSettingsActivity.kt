@@ -103,7 +103,7 @@ class MusicSettingsActivity : Activity() {
 
     private fun inputPage() {
         mode=prefs.getInt("inputMode",0)
-        val types=listOf("Audio File","System Audio","System Audio (Shizuku)")
+        val types=listOf("Audio File","System Audio","System Audio (Shizuku · exclusive beta)","System Audio (Shizuku · legacy screen sharing)")
         val group=RadioGroup(this)
         types.forEachIndexed { i,name -> group.addView(RadioButton(this).apply { id=i+100; text=name }) }
         group.check(mode+100); content.addView(group)
@@ -125,7 +125,8 @@ class MusicSettingsActivity : Activity() {
         }
         content.addView(speaker)
         if(mode==0) { button("Open audio file") { pick("audio","audio/*") }; return }
-        label("Android captures permitted media from the selected app. Start source playback after starting capture. When prompted, check whether original audio becomes silent before confirming. Processed audio stays paused until confirmation.")
+        if(mode==2) label("Experimental exclusive routing, Android 12+. Select one app and start its permitted media playback. No screen sharing or mute confirmation. If the device cannot safely open the route, capture stops. Stop restores normal audio.")
+        else label("Android captures permitted media from the selected app. Start source playback after starting capture. When prompted, check whether original audio becomes silent before confirming. Processed audio stays paused until confirmation.")
         apps=spinner(emptyList())
         background {
             val list=packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0)
@@ -142,7 +143,7 @@ class MusicSettingsActivity : Activity() {
         label("Preferred capture format")
         val formats=spinner(CaptureFormats.candidates.map { it.label })
         formats.setSelection(prefs.getInt("capturePreferredFormat",0).coerceIn(0,CaptureFormats.candidates.lastIndex))
-        if(mode==2) button("Grant Shizuku session access") {
+        if(mode>=2) button("Grant Shizuku access") {
             runCatching {
                 check(Shizuku.pingBinder()) { "Start Shizuku with wireless debugging" }
                 if(!LiveInput.shizukuReady()) Shizuku.requestPermission(71)
@@ -152,22 +153,30 @@ class MusicSettingsActivity : Activity() {
             if(Build.VERSION.SDK_INT<29) { report("Requires Android 10 or later"); return@button }
             requestedPackage=packages.getOrNull(apps.selectedItemPosition).orEmpty()
             if(requestedPackage.isBlank()) { report("Select an app"); return@button }
-            requestedShizuku=mode==2
-            MusicDiagnostics.target(requestedPackage,requestedShizuku)
+            requestedShizuku=mode>=2
+            MusicDiagnostics.target(requestedPackage,requestedShizuku,mode==2)
             if(requestedShizuku && !LiveInput.shizukuReady()) { report("Shizuku ADB access is required for this mode"); return@button }
             val format=formats.selectedItemPosition.coerceAtLeast(0)
             val edit=prefs.edit().putString("package",requestedPackage).putInt("capturePreferredFormat",format)
             if(format!=prefs.getInt("capturePreferredFormat",0)) edit.remove("captureRetryFormat")
             edit.apply()
-            if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)
+            if(mode==2) {
+                if(Build.VERSION.SDK_INT<31) { report("Exclusive loopback requires Android 12 or later"); return@button }
+                val selected=requestedPackage
+                AlertDialog.Builder(this).setTitle("Route selected app audio")
+                    .setMessage("Process permitted media from this selected app through the rack. No screen sharing. Normal audio returns when stopped. This beta does not override a source app's capture restrictions.")
+                    .setNegativeButton("Cancel",null)
+                    .setPositiveButton("Start") { _,_-> MusicService.loopback(this,selected) }.show()
+            } else if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)
                 requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO),31)
             else consent()
         }
-        button("Confirm original is silent") {
+        if(mode!=2) button("Confirm original is silent") {
             report(if(MusicService.confirmOriginalSilent()) "Confirmation received. Checking capture and session again." else "Start capture and wait for the original audio check first.")
         }
         button("Original still audible") {
-            report(if(MusicService.reportOriginalAudible()) "Checking suppression again. If original audio remains audible, tap again to stop capture and restore it." else "No active original audio check.")
+            val reported=MusicService.reportOriginalAudible()
+            report(if(!reported) "No active original audio check." else if(mode==2) "Exclusive route failed; restoring original audio." else "Checking suppression again. If original audio remains audible, tap again to stop capture and restore it.")
         }
         button("Stop capture and restore original audio") { MusicService.stop(this) }
     }
@@ -329,7 +338,7 @@ class MusicSettingsActivity : Activity() {
     }
     private fun updateState() {
         if(!::state.isInitialized) return
-        state.text=if(tab==0 && mode==2) {
+        state.text=if(tab==0 && mode>=2) {
             val auth=if(LiveInput.shizukuReady()) "Shizuku · ADB authorized" else "Shizuku · unavailable or permission required"
             listOf(auth,MusicService.status).filter { it.isNotBlank() }.joinToString("\n")
         } else MusicService.status

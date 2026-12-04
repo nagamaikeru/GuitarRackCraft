@@ -44,9 +44,9 @@ internal object MusicDiagnostics {
         "com.google.android.apps.youtube.music" -> "YouTube Music"
         else -> "other"
     }
-    fun target(pkg: String, privileged: Boolean) {
+    fun target(pkg: String, privileged: Boolean, exclusive: Boolean=false) {
         targetApp=appLabel(pkg)
-        targetMode=if(privileged) "shizuku" else "standard"
+        targetMode=if(exclusive) "shizuku-exclusive" else if(privileged) "shizuku" else "standard"
         event("capture_target","app=$targetApp mode=$targetMode")
     }
     fun targetStopped() {

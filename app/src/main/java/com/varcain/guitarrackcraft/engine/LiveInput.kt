@@ -30,7 +30,7 @@ internal fun sameConfirmedTopology(privileged: Boolean, held: Set<String>, activ
 
 internal class LiveInput(private val ctx: Context, private val projection: MediaProjection,
                          private val pkg: String, private val privileged: Boolean, private val preferredFormat: Int,
-                         private val message: (String)->Unit, private val terminated: (String)->Unit) {
+                         private val message: (String)->Unit, private val terminated: (String)->Unit) : MusicCapture {
     private val uid=ctx.packageManager.getApplicationInfo(pkg,0).uid
     private val on=AtomicBoolean(true)
     private val capture=Executors.newSingleThreadExecutor { r -> Thread(r,"Playback capture") }
@@ -41,11 +41,11 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
     private data class HeldEffect(val fx: DynamicsProcessing, val gains: FloatArray, val enabled: Boolean)
     @Volatile private var observed=Sessions(emptySet(),0L)
     private val routeEpoch=AtomicLong()
-    @Volatile var routeAvailable=true
+    @Volatile override var routeAvailable=true
         set(value) {
             if(field!=value) { field=value; routeEpoch.incrementAndGet() }
         }
-    @Volatile var monitoring=false
+    @Volatile override var monitoring=false
         private set
     @Volatile private var muteTicket=0L
     @Volatile private var confirmedTicket=0L
@@ -55,14 +55,14 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
 
     // Parameter readback is not acoustic proof. The listener confirms silence
     // while the processed output is still paused, for each new session.
-    fun confirmOriginalSilent(): Boolean {
+    override fun confirmOriginalSilent(): Boolean {
         val ticket=muteTicket
         if(ticket==0L || !on.get() || !routeAvailable || retryTicket.get()==ticket) return false
         confirmedTicket=ticket
         MusicDiagnostics.event("capture_mute","listener confirmation requested ticket=$ticket")
         return true
     }
-    fun reportOriginalAudible(): Boolean {
+    override fun reportOriginalAudible(): Boolean {
         val ticket=muteTicket
         if(ticket==0L || !on.get()) return false
         MusicDiagnostics.event("capture_mute","listener reported original audible ticket=$ticket")
@@ -115,7 +115,7 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
         }
     }
 
-    fun start() {
+    override fun start() {
         require(Build.VERSION.SDK_INT>=29 && uid!=android.os.Process.myUid())
         require(ctx.packageManager.getPackagesForUid(uid)?.size==1) { "A shared UID cannot isolate this app" }
         MusicDiagnostics.target(pkg,privileged)
@@ -575,7 +575,7 @@ internal class LiveInput(private val ctx: Context, private val projection: Media
             main.post { terminated(reason) }
         }
     }
-    fun close() {
+    override fun close() {
         on.set(false)
         if(WavPlayer.live) { NativeEngine.getInstance().wavPause(); WavPlayer.unload() }
         capture.shutdownNow(); sessions.shutdownNow()

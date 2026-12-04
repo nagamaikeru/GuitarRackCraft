@@ -26,7 +26,7 @@ class MusicService : Service() {
     private var resumeOnGain=false
     private var waiting=false
     private var recovering=false
-    private var capture: LiveInput?=null
+    private var capture: MusicCapture?=null
     private var captureUidPackage: String?=null
     private var captureGeneration=0L
     private var isForeground=false
@@ -89,15 +89,35 @@ class MusicService : Service() {
     }
     override fun onBind(intent: Intent?): IBinder?=null
     override fun onStartCommand(intent: Intent?,flags: Int,startId: Int): Int {
-        val projecting=intent?.action==CAPTURE || capture!=null
+        val projecting=intent?.action==CAPTURE || (intent?.action!=LOOPBACK && capture is LiveInput)
         try {
             foreground(projecting)
             when(intent?.action) {
                 PLAY -> startFile()
                 PAUSE -> pauseFile()
                 STOP -> stopSelf()
+                LOOPBACK -> {
+                    check(Build.VERSION.SDK_INT>=31 && LiveInput.shizukuReady())
+                    routeGeneration.incrementAndGet(); waiting=false
+                    captureGeneration++
+                    capture?.close(); capture=null; WavPlayer.unload(); releaseFocus()
+                    val d=MusicRoutes.find(this) ?: error("Connect headphones or enable speaker output")
+                    MusicRoutes.bind(d)
+                    MusicDiagnostics.route("loopback output selected",d)
+                    val pkg=requireNotNull(intent.getStringExtra("pkg"))
+                    captureUidPackage=pkg
+                    val version=++captureGeneration
+                    val format=getSharedPreferences("music",0).getInt("capturePreferredFormat",0)
+                    MusicDiagnostics.target(pkg,true,true)
+                    MusicDiagnostics.projection("not required (exclusive loopback)")
+                    val next=LoopbackInput(this,pkg,format,
+                        { msg -> main.post { if(version==captureGeneration) { status=msg; update() } } },
+                        { reason -> if(version==captureGeneration) { status=reason; stopSelf() } })
+                    capture=next; status="Preparing exclusive loopback"; next.start()
+                }
                 CAPTURE -> {
                     check(Build.VERSION.SDK_INT>=29)
+                    routeGeneration.incrementAndGet(); waiting=false
                     captureGeneration++
                     capture?.close(); capture=null; WavPlayer.unload(); releaseFocus()
                     val d=MusicRoutes.find(this) ?: error("Connect headphones or enable speaker output")
@@ -149,8 +169,14 @@ class MusicService : Service() {
     private fun lostRoute() {
         if(!active) return
         routeGeneration.incrementAndGet()
+        val exclusive=capture is LoopbackInput
         capture?.routeAvailable=false
         NativeEngine.getInstance().nativeMusicRoute(-1)
+        if(exclusive) {
+            MusicDiagnostics.route("exclusive loopback stopped: output lost")
+            stopSelf()
+            return
+        }
         waiting=true; status="Waiting for the selected headphones"
         MusicDiagnostics.route("output lost")
         update()
@@ -183,7 +209,11 @@ class MusicService : Service() {
             if(!alive) return
             if(isForeground) {
                 val stats=NativeEngine.getInstance().nativeMusicStats()
-                if(stats[0]==1) { status="VST stopped responding. Reopen the plugin and reload the source"; WavPlayer.pauseNative() }
+                if(stats[0]==1) {
+                    status="VST stopped responding. Reopen the plugin and reload the source"
+                    WavPlayer.pauseNative()
+                    if(capture is LoopbackInput) { stopSelf(); return }
+                }
                 // Waiting for initial session verification intentionally has no live output yet.
                 val shouldOutput=WavPlayer.wantPlay || capture?.monitoring==true
                 if(!waiting && shouldOutput) {
@@ -273,6 +303,7 @@ class MusicService : Service() {
         private const val PAUSE="music.pause"
         private const val STOP="music.stop"
         private const val CAPTURE="music.capture"
+        private const val LOOPBACK="music.loopback"
         @Volatile var active=false; private set
         @Volatile var status=""; internal set
         @Volatile private var instance: MusicService?=null
@@ -281,6 +312,9 @@ class MusicService : Service() {
         fun stop(c: Context) { c.stopService(Intent(c,MusicService::class.java)) }
         fun confirmOriginalSilent(): Boolean = instance?.capture?.confirmOriginalSilent() ?: false
         fun reportOriginalAudible(): Boolean = instance?.capture?.reportOriginalAudible() ?: false
+        fun loopback(c: Context,pkg: String) {
+            c.startForegroundService(Intent(c,MusicService::class.java).setAction(LOOPBACK).putExtra("pkg",pkg))
+        }
         fun capture(c: Context,pkg: String,shizuku: Boolean,grant: Intent) {
             c.startForegroundService(Intent(c,MusicService::class.java).setAction(CAPTURE)
                 .putExtra("pkg",pkg).putExtra("shizuku",shizuku).putExtra("grant",grant))

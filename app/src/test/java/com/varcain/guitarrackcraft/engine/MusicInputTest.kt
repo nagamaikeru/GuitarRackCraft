@@ -57,6 +57,19 @@ class MusicInputTest {
         assertEquals(listOf("-141273|18|9|48000|3","141273|17|4,9|48000|3"),SessionInspector.parsePlayers(rows,10123))
     }
 
+    @Test fun exclusiveRouteRejectsSelfSharedAndCrossProfileUid() {
+        assertTrue(LoopbackProtocol.isolatedUid(10123,10124,1))
+        assertFalse(LoopbackProtocol.isolatedUid(10123,10123,1))
+        assertFalse(LoopbackProtocol.isolatedUid(10123,10124,2))
+        assertFalse(LoopbackProtocol.isolatedUid(10123,110124,1))
+        assertFalse(LoopbackProtocol.isolatedUid(10123,2000,1))
+        assertFalse(LoopbackProtocol.isolatedUid(10123,10124,0))
+        assertTrue(LoopbackProtocol.blockValid(8192,8))
+        assertTrue(LoopbackProtocol.blockValid(4096,4))
+        assertFalse(LoopbackProtocol.blockValid(8193,8))
+        assertFalse(LoopbackProtocol.blockValid(2,4))
+        assertFalse(LoopbackProtocol.blockValid(15,8))
+    }
     @Test fun captureRotationAlignmentAndPcm16Channels() {
         assertEquals(listOf(2,3,0,1),CaptureFormats.order(2))
         assertFalse(CaptureFormats.aligned(-2,8))
