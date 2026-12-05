@@ -48,8 +48,13 @@ internal class ExclusiveAudioPolicy(private val context: Context, private val ui
         return count
     }
 
-    fun open(format: CaptureFormats.Format): AudioRecord {
+    fun open(format: CaptureFormats.Format, stage: (String)->Unit): AudioRecord {
         check(registered==null)
+        stage("buffer preflight")
+        val minBytes=AudioRecord.getMinBufferSize(format.rate,AudioFormat.CHANNEL_IN_STEREO,format.encoding)
+        stage("buffer preflight result=$minBytes")
+        check(minBytes>0) { "loopback_buffer_unsupported" }
+        stage("mixing rule")
         val ruleType=Class.forName("android.media.audiopolicy.AudioMixingRule")
         val builderType=Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
         val builder=builderType.getConstructor().newInstance()
@@ -61,6 +66,7 @@ internal class ExclusiveAudioPolicy(private val context: Context, private val ui
             builderType.getMethod("addRule",AudioAttributes::class.java,Int::class.javaPrimitiveType)
                 .invoke(builder,AudioAttributes.Builder().setUsage(usage).build(),usageRule)
         val rule=builderType.getMethod("build").invoke(builder)
+        stage("audio mix")
         val mixType=Class.forName("android.media.audiopolicy.AudioMix")
         val mixBuilderType=Class.forName("android.media.audiopolicy.AudioMix\$Builder")
         val mixBuilder=mixBuilderType.getConstructor(ruleType).newInstance(rule)
@@ -70,31 +76,34 @@ internal class ExclusiveAudioPolicy(private val context: Context, private val ui
         mixBuilderType.getMethod("setRouteFlags",Int::class.javaPrimitiveType)
             .invoke(mixBuilder,mixType.getField("ROUTE_FLAG_LOOP_BACK").getInt(null))
         val mix=requireNotNull(mixBuilderType.getMethod("build").invoke(mixBuilder))
+        stage("policy builder")
         val policyBuilderType=Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
         val pb=policyBuilderType.getConstructor(Context::class.java).newInstance(context)
         policyBuilderType.getMethod("addMix",mixType).invoke(pb,mix)
         val p=requireNotNull(policyBuilderType.getMethod("build").invoke(pb))
+        stage("registerAudioPolicy")
         val result=manager.javaClass.getMethod("registerAudioPolicy",policyType).invoke(manager,p) as Int
-        check(result==0) { "AudioPolicy rejected: $result" }
-        registered=p
-        try {
-            val r=policyType.getMethod("createAudioRecordSink",mixType).invoke(p,mix) as? AudioRecord
-                ?: error("AudioPolicy sink unavailable")
-            record=r
-            check(r.state==AudioRecord.STATE_INITIALIZED && r.sampleRate==format.rate &&
-                r.channelCount==2 && r.audioFormat==format.encoding) { "AudioPolicy sink format mismatch" }
-            return r
-        } catch(e: Throwable) {
-            close()
-            throw e
-        }
+        // Ownership is recorded before any callback that could throw.
+        if(result==0) registered=p
+        stage("registerAudioPolicy result=$result")
+        check(result==0) { "loopback_policy_registration_failed" }
+        stage("createAudioRecordSink")
+        val r=policyType.getMethod("createAudioRecordSink",mixType).invoke(p,mix) as? AudioRecord
+            ?: error("loopback_sink_unavailable")
+        record=r
+        stage("sink state=${r.state} rate=${r.sampleRate} channels=${r.channelCount} encoding=${r.audioFormat}")
+        check(r.state==AudioRecord.STATE_INITIALIZED && r.sampleRate==format.rate &&
+            r.channelCount==2 && r.audioFormat==format.encoding) { "loopback_sink_format_mismatch" }
+        stage("sink validated")
+        // The service's finally block owns all cleanup, including on failure.
+        return r
     }
     override fun close() {
         record?.let { r -> runCatching { r.stop() }; runCatching { r.release() } }
         record=null
         val p=registered
-        registered=null
         if(p!=null) manager.javaClass.getMethod("unregisterAudioPolicy",policyType).invoke(manager,p)
+        registered=null
     }
     companion object {
         fun shellContext(context: Context, state: (String)->Unit): Context {

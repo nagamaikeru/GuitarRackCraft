@@ -107,7 +107,7 @@ class MusicService : Service() {
                     val pkg=requireNotNull(intent.getStringExtra("pkg"))
                     captureUidPackage=pkg
                     val version=++captureGeneration
-                    val format=getSharedPreferences("music",0).getInt("capturePreferredFormat",0)
+                    val format=CaptureFormats.exclusiveCompatibilityIndex
                     MusicDiagnostics.target(pkg,true,true)
                     MusicDiagnostics.projection("not required (exclusive loopback)")
                     val next=LoopbackInput(this,pkg,format,

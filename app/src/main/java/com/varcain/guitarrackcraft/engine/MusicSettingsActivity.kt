@@ -140,9 +140,11 @@ class MusicSettingsActivity : Activity() {
                 }
             }
         }
-        label("Preferred capture format")
+        label(if(mode==2) "Exclusive compatibility format (VST processing remains Float32)" else "Preferred capture format")
         val formats=spinner(CaptureFormats.candidates.map { it.label })
-        formats.setSelection(prefs.getInt("capturePreferredFormat",0).coerceIn(0,CaptureFormats.candidates.lastIndex))
+        formats.setSelection(if(mode==2) CaptureFormats.exclusiveCompatibilityIndex else
+            prefs.getInt("capturePreferredFormat",0).coerceIn(0,CaptureFormats.candidates.lastIndex))
+        formats.isEnabled=mode!=2
         if(mode>=2) button("Grant Shizuku access") {
             runCatching {
                 check(Shizuku.pingBinder()) { "Start Shizuku with wireless debugging" }
@@ -157,8 +159,11 @@ class MusicSettingsActivity : Activity() {
             MusicDiagnostics.target(requestedPackage,requestedShizuku,mode==2)
             if(requestedShizuku && !LiveInput.shizukuReady()) { report("Shizuku ADB access is required for this mode"); return@button }
             val format=formats.selectedItemPosition.coerceAtLeast(0)
-            val edit=prefs.edit().putString("package",requestedPackage).putInt("capturePreferredFormat",format)
-            if(format!=prefs.getInt("capturePreferredFormat",0)) edit.remove("captureRetryFormat")
+            val edit=prefs.edit().putString("package",requestedPackage)
+            if(mode!=2) {
+                edit.putInt("capturePreferredFormat",format)
+                if(format!=prefs.getInt("capturePreferredFormat",0)) edit.remove("captureRetryFormat")
+            }
             edit.apply()
             if(mode==2) {
                 if(Build.VERSION.SDK_INT<31) { report("Exclusive loopback requires Android 12 or later"); return@button }

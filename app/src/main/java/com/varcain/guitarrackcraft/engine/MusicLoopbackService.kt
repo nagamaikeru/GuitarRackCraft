@@ -24,7 +24,7 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
     override fun start(targetPackage: String, formatIndex: Int, events: ILoopbackEvents) {
         check(callerAllowed())
         check(used.compareAndSet(false,true)) { "Use a new service for each capture" }
-        require(formatIndex in CaptureFormats.candidates.indices)
+        require(formatIndex==CaptureFormats.exclusiveCompatibilityIndex)
         val uid=context.packageManager.getApplicationInfo(targetPackage,0).uid
         require(LoopbackProtocol.isolatedUid(owner,uid,context.packageManager.getPackagesForUid(uid)?.size ?: 0))
         val death=IBinder.DeathRecipient { requestStop(); exitProcess(0) }
@@ -52,14 +52,19 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                 }
                 if(!running.get()) return@Thread
                 val f=CaptureFormats.candidates[formatIndex]
-                phase="register route"
-                val r=p.open(f)
+                events.state("source preflight passed; exclusive format=${f.label}")
+                val r=p.open(f) { step ->
+                    phase="route/$step"
+                    events.state(phase)
+                }
                 recorder=r
                 if(!running.get()) return@Thread
                 phase="start sink"
                 r.startRecording()
-                check(r.recordingState==AudioRecord.RECORDSTATE_RECORDING)
-                check(events.ready(r.sampleRate,r.audioFormat)) { "Client rejected sink format" }
+                phase="start sink state=${r.recordingState}"
+                check(r.recordingState==AudioRecord.RECORDSTATE_RECORDING) { "loopback_sink_not_recording" }
+                events.state("sink recording started")
+                check(events.ready(r.sampleRate,r.audioFormat)) { "loopback_client_rejected_format" }
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 val buffer=ByteBuffer.allocateDirect(LoopbackProtocol.MAX_BLOCK_BYTES).order(ByteOrder.nativeOrder())
                 var lastRead=SystemClock.elapsedRealtime()
@@ -120,7 +125,10 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                     val code=cause.message
                     if(code in setOf("shell_process_identity","shell_package_uid","shell_routing_permission",
                         "shell_activity_thread_missing","shell_loaded_package_missing","shell_independent_context_missing",
-                        "shell_attribution_mismatch","shell_context_permission")) reason="$phase: $code"
+                        "shell_attribution_mismatch","shell_context_permission",
+                        "loopback_buffer_unsupported","loopback_policy_registration_failed",
+                        "loopback_sink_unavailable","loopback_sink_format_mismatch",
+                        "loopback_sink_not_recording","loopback_client_rejected_format")) reason="$phase: $code"
                     if(cause is IllegalStateException && cause.message?.startsWith("Source")==true)
                         reason="$phase: source permission or identity rejected"
                     if(cause is IllegalStateException && cause.message?.startsWith("Selected")==true)

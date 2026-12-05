@@ -78,6 +78,12 @@ class MusicInputTest {
         assertFalse(LoopbackProtocol.blockValid(2,4))
         assertFalse(LoopbackProtocol.blockValid(15,8))
     }
+    @Test fun exclusiveCompatibilityUses48kStereoPcm16() {
+        val f=CaptureFormats.candidates[CaptureFormats.exclusiveCompatibilityIndex]
+        assertEquals(48000,f.rate)
+        assertFalse(f.floating)
+        assertEquals(4,f.frameBytes)
+    }
     @Test fun captureRotationAlignmentAndPcm16Channels() {
         assertEquals(listOf(2,3,0,1),CaptureFormats.order(2))
         assertFalse(CaptureFormats.aligned(-2,8))

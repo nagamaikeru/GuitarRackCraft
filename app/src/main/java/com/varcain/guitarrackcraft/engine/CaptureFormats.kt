@@ -14,6 +14,8 @@ internal object CaptureFormats {
         Format(48000,AudioFormat.ENCODING_PCM_FLOAT), Format(44100,AudioFormat.ENCODING_PCM_FLOAT),
         Format(48000,AudioFormat.ENCODING_PCM_16BIT), Format(44100,AudioFormat.ENCODING_PCM_16BIT)
     )
+    // AOSP Remote Submix compatibility baseline. Do not silently change source policy.
+    val exclusiveCompatibilityIndex: Int get() = candidates.indexOfFirst { it.rate==48000 && !it.floating }
     fun order(preferred: Int): List<Int> = (0 until candidates.size).map { (it+preferred).mod(candidates.size) }
     fun aligned(size: Int,frameBytes: Int)=size>0 && size%frameBytes==0
     fun toFloat32(raw: ByteBuffer,pcm: ByteBuffer,frames: Int) {

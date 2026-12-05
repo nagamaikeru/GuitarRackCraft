@@ -23,7 +23,7 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
     private val main=Handler(Looper.getMainLooper())
     private val queue=ArrayBlockingQueue<ByteArray>(LoopbackProtocol.QUEUE_BLOCKS)
     private val args=Shizuku.UserServiceArgs(ComponentName(ctx,MusicLoopbackService::class.java))
-        .processNameSuffix("music_exclusive_v2").daemon(false).version(2)
+        .processNameSuffix("music_exclusive_v3").daemon(false).version(3)
     @Volatile private var token=0L
     @Volatile private var ready=false
     @Volatile private var bound=false
