@@ -57,6 +57,14 @@ class MusicInputTest {
         assertEquals(listOf("-141273|18|9|48000|3","141273|17|4,9|48000|3"),SessionInspector.parsePlayers(rows,10123))
     }
 
+    @Test fun shellContextMustMatchActualProcessIdentity() {
+        assertTrue(LoopbackProtocol.shellIdentity(2000,2000,2000,"com.android.shell"))
+        assertFalse(LoopbackProtocol.shellIdentity(2000,2000,2000,"com.varcain.guitarrackcraft"))
+        assertFalse(LoopbackProtocol.shellIdentity(2000,10123,2000,"com.android.shell"))
+        assertFalse(LoopbackProtocol.shellIdentity(10123,2000,2000,"com.android.shell"))
+        assertFalse(LoopbackProtocol.shellIdentity(2000,2000,10123,"com.android.shell"))
+        assertFalse(LoopbackProtocol.shellIdentity(2000,2000,2000,null))
+    }
     @Test fun exclusiveRouteRejectsSelfSharedAndCrossProfileUid() {
         assertTrue(LoopbackProtocol.isolatedUid(10123,10124,1))
         assertFalse(LoopbackProtocol.isolatedUid(10123,10123,1))

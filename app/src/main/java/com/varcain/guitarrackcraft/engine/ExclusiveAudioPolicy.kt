@@ -97,11 +97,44 @@ internal class ExclusiveAudioPolicy(private val context: Context, private val ui
         if(p!=null) manager.javaClass.getMethod("unregisterAudioPolicy",policyType).invoke(manager,p)
     }
     companion object {
-        fun shellContext(context: Context): Context {
-            check(Build.VERSION.SDK_INT>=31 && Process.myUid()==2000)
-            val shell=context.createPackageContext("com.android.shell",0)
-            check(shell.attributionSource.uid==2000 && shell.attributionSource.packageName=="com.android.shell")
-            check(shell.checkSelfPermission("android.permission.MODIFY_AUDIO_ROUTING")==android.content.pm.PackageManager.PERMISSION_GRANTED)
+        fun shellContext(context: Context, state: (String)->Unit): Context {
+            check(Build.VERSION.SDK_INT>=31 && Process.myUid()==2000) { "shell_process_identity" }
+            val name="com.android.shell"
+            val permission="android.permission.MODIFY_AUDIO_ROUTING"
+            val granted=android.content.pm.PackageManager.PERMISSION_GRANTED
+            val info=context.packageManager.getApplicationInfo(name,0)
+            check(info.uid==Process.myUid()) { "shell_package_uid" }
+            check(context.checkPermission(permission,Process.myPid(),Process.myUid())==granted &&
+                context.packageManager.checkPermission(permission,name)==granted) { "shell_routing_permission" }
+            state("shell preflight: process and routing permission verified")
+            fun matches(c: Context): Boolean = LoopbackProtocol.shellIdentity(
+                Process.myUid(),c.applicationInfo.uid,c.attributionSource.uid,c.attributionSource.packageName)
+            val derived=context.createPackageContext(name,0)
+            val shell=if(matches(derived)) {
+                state("shell context: derived identity verified")
+                derived
+            } else {
+                // ContextImpl.createPackageContext inherits mOpPackageName from its
+                // container. Construct an independent context for the actual process
+                // UID's installed package, not a forged AttributionSource.
+                state("shell context: derived attribution mismatch; trying independent context")
+                val activityThread=Class.forName("android.app.ActivityThread")
+                val thread=activityThread.getMethod("currentActivityThread").invoke(null)
+                    ?: error("shell_activity_thread_missing")
+                val compatibility=Class.forName("android.content.res.CompatibilityInfo")
+                val defaultCompatibility=compatibility.getField("DEFAULT_COMPATIBILITY_INFO").get(null)
+                val loaded=activityThread.getMethod("getPackageInfo",ApplicationInfo::class.java,
+                    compatibility,Int::class.javaPrimitiveType)
+                    .invoke(thread,info,defaultCompatibility,0)
+                    ?: error("shell_loaded_package_missing")
+                val factory=Class.forName("android.app.ContextImpl").getDeclaredMethod(
+                    "createAppContext",activityThread,Class.forName("android.app.LoadedApk"))
+                factory.isAccessible=true
+                (factory.invoke(null,thread,loaded) as? Context) ?: error("shell_independent_context_missing")
+            }
+            check(matches(shell)) { "shell_attribution_mismatch" }
+            check(shell.checkSelfPermission(permission)==granted) { "shell_context_permission" }
+            state("shell context: final identity and permission verified")
             return shell
         }
     }

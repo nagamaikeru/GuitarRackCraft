@@ -37,7 +37,9 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
             var phase="shell context"
             var reason="stopped"
             try {
-                val shell=ExclusiveAudioPolicy.shellContext(context)
+                events.state("shell preflight: begin")
+                val shell=ExclusiveAudioPolicy.shellContext(context) { events.state(it) }
+                phase="policy API initialization"
                 val p=ExclusiveAudioPolicy(shell,uid)
                 policy=p
                 phase="source consent"
@@ -114,6 +116,11 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                     // Exception types only, no raw source metadata.
                     val cause=(e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
                     reason="$phase: ${cause.javaClass.simpleName}"
+                    // Export only our fixed internal stage codes, not arbitrary framework messages.
+                    val code=cause.message
+                    if(code in setOf("shell_process_identity","shell_package_uid","shell_routing_permission",
+                        "shell_activity_thread_missing","shell_loaded_package_missing","shell_independent_context_missing",
+                        "shell_attribution_mismatch","shell_context_permission")) reason="$phase: $code"
                     if(cause is IllegalStateException && cause.message?.startsWith("Source")==true)
                         reason="$phase: source permission or identity rejected"
                     if(cause is IllegalStateException && cause.message?.startsWith("Selected")==true)

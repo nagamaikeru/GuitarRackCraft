@@ -29,3 +29,7 @@ PCM16/Float32 selectable, no silent sample-rate fallback.
 Actual Motorola/Xiaomi support, original audio suppression, route cleanup,
 capture permissions and track-switch behavior require physical tests.
 The unit tests cover UID isolation and PCM block validation, not Android HAL.
+
+## 0.2.6 shell context initialization
+
+Device report GRC-diagnostics (12): two exclusive attempts stopped before policy registration, at shell context IllegalStateException. AOSP ContextImpl (android16-qpr2-release) inherits the container op-package when creating a derived package context. Check real shell package UID and routing permission first; if derived attribution differs, request an independent framework app context for the already verified shell package (no code-loading flags, no attribution-field rewriting, no permission bypass). Recheck identity and permissions before opening a policy. Log individual preflight stages. The device report did not distinguish the exact failed check, so this is a targeted compatibility fix, not a verified device resolution. All source capture checks remain unchanged.
