@@ -1,163 +1,147 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.varcain.guitarrackcraft.engine
 
+import android.content.Context
 import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.net.Uri
 import android.os.SystemClock
-import java.io.File
-import java.io.RandomAccessFile
+import java.io.BufferedInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.roundToLong
 
-/**
- * Decode a local mono/stereo audio track to an ordinary little-endian PCM WAV.
- * The native host still owns playback and resampling. No lossy re-encoding.
- * The decoder's actual PCM encoding is preserved, not assumed to be float.
- * Deliberately reject surround, encrypted tracks and mid-stream format changes.
- */
 internal object AudioFileDecoder {
-    private const val MAX_SAMPLES = 100_000_000L
-    private const val TIMEOUT_US = 10_000L
-    private data class Pcm(val rate: Int, val channels: Int, val bits: Int, val format: Int) {
-        val frameBytes get() = channels * (bits / 8)
-    }
+    private const val CHUNK=2048
+    private fun buffer()=ByteBuffer.allocateDirect(CHUNK*8).order(ByteOrder.nativeOrder())
 
-    private fun pcm(format: MediaFormat): Pcm {
-        val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-        val rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        require(channels in 1..2 && rate in 1..768000) { "Only mono/stereo PCM is supported" }
-        val encoding = if (format.containsKey(MediaFormat.KEY_PCM_ENCODING))
-            format.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
-        return when (encoding) {
-            AudioFormat.ENCODING_PCM_16BIT -> Pcm(rate, channels, 16, 1)
-            AudioFormat.ENCODING_PCM_FLOAT -> Pcm(rate, channels, 32, 3)
-            AudioFormat.ENCODING_PCM_24BIT_PACKED -> Pcm(rate, channels, 24, 1)
-            AudioFormat.ENCODING_PCM_32BIT -> Pcm(rate, channels, 32, 1)
-            else -> error("Unsupported decoded PCM encoding: $encoding")
+    fun stream(context: Context, uri: Uri, seconds: Double, sink: PcmSink) {
+        BufferedInputStream(requireNotNull(context.contentResolver.openInputStream(uri)),32768).use { input ->
+            input.mark(12)
+            val probe=ByteArray(12)
+            input.readFully(probe)
+            input.reset()
+            if(String(probe,0,4,Charsets.US_ASCII)=="RIFF" && String(probe,8,4,Charsets.US_ASCII)=="WAVE") {
+                val wav=WaveHeader.read(input)
+                val pcm=wav.format
+                val start=(seconds*pcm.rate).roundToLong().coerceIn(0,wav.frames)
+                input.skipFully(start*pcm.stride)
+                sink.checkActive()
+                MusicDiagnostics.source("WAV",pcm.rate,if(pcm.floating) "Float32" else "PCM${pcm.bits} → Float32")
+                sink.begin(pcm.rate,start,wav.frames.toDouble()/pcm.rate)
+                val raw=ByteArray(CHUNK*pcm.stride)
+                val view=ByteBuffer.wrap(raw)
+                val out=buffer()
+                var remaining=wav.frames-start
+                while(remaining>0) {
+                    sink.checkActive()
+                    val n=minOf(CHUNK.toLong(),remaining).toInt()
+                    input.readFully(raw,n*pcm.stride)
+                    view.clear(); pcm.stereo(view,out,n); sink.write(out,n)
+                    remaining-=n
+                }
+                return
+            }
         }
-    }
-
-    private fun header(p: Pcm, bytes: Long): ByteArray =
-        ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put("RIFF".toByteArray(Charsets.US_ASCII)); putInt((36 + bytes + (bytes and 1L)).toInt())
-            put("WAVEfmt ".toByteArray(Charsets.US_ASCII)); putInt(16)
-            putShort(p.format.toShort()); putShort(p.channels.toShort())
-            putInt(p.rate); putInt(p.rate * p.frameBytes)
-            putShort(p.frameBytes.toShort()); putShort(p.bits.toShort())
-            put("data".toByteArray(Charsets.US_ASCII)); putInt(bytes.toInt())
-        }.array()
-
-    fun decode(source: File, target: File) {
-        val extractor = MediaExtractor()
-        var codec: MediaCodec? = null
+        val ex=MediaExtractor()
+        var codec: MediaCodec?=null
         try {
-            extractor.setDataSource(source.absolutePath)
-            val track = (0 until extractor.trackCount).firstOrNull { i ->
-                extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
-            } ?: error("No audio track found")
-            val input = extractor.getTrackFormat(track)
-            require(input.getInteger(MediaFormat.KEY_CHANNEL_COUNT) in 1..2) { "Only mono/stereo files are supported" }
-            val mime = input.getString(MediaFormat.KEY_MIME) ?: error("Missing audio MIME type")
-            extractor.selectTrack(track)
-
-            // Some decoders accept a float output request; others only support PCM16.
-            // Retry configuration without the request if necessary.
-            fun startDecoder(wantFloat: Boolean): MediaCodec {
-                val f = extractor.getTrackFormat(track)
-                if (wantFloat) f.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT)
-                val c = MediaCodec.createDecoderByType(mime)
+            ex.setDataSource(context,uri,null)
+            val track=(0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it)
+                .getString(MediaFormat.KEY_MIME)?.startsWith("audio/")==true } ?: error("No audio track")
+            val input=ex.getTrackFormat(track)
+            val mime=requireNotNull(input.getString(MediaFormat.KEY_MIME))
+            val sourceFormat=when(mime) {
+                "audio/mpeg" -> "MP3"
+                "audio/flac" -> "FLAC"
+                "audio/mp4a-latm", "audio/aac" -> "AAC"
+                "audio/opus" -> "Opus"
+                "audio/vorbis" -> "Vorbis"
+                else -> "other audio"
+            }
+            val sourceRate=if(input.containsKey(MediaFormat.KEY_SAMPLE_RATE)) input.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 0
+            val duration=if(input.containsKey(MediaFormat.KEY_DURATION)) input.getLong(MediaFormat.KEY_DURATION)/1e6 else 0.0
+            val requestedUs=(seconds.coerceAtLeast(0.0)*1e6).roundToLong()
+            ex.selectTrack(track)
+            if(requestedUs>0) ex.seekTo(requestedUs,MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            fun start(wantFloat: Boolean): MediaCodec {
+                val c=MediaCodec.createDecoderByType(mime)
                 try {
-                    c.configure(f, null, null, 0)
-                    c.start()
+                    val format=ex.getTrackFormat(track)
+                    if(wantFloat) format.setInteger(MediaFormat.KEY_PCM_ENCODING,AudioFormat.ENCODING_PCM_FLOAT)
+                    c.configure(format,null,null,0); c.start()
                     return c
-                } catch (e: Exception) {
-                    c.release()
-                    throw e
-                }
+                } catch(e: Exception) { c.release(); throw e }
             }
-            val decoder = try { startDecoder(true) } catch (_: Exception) { startDecoder(false) }
-            codec = decoder
-            RandomAccessFile(target, "rw").use { output ->
-                output.setLength(0)
-                output.write(ByteArray(44))
-                var inputDone = false
-                var outputDone = false
-                var actual: Pcm? = null
-                var bytes = 0L
-                var lastProgress = SystemClock.elapsedRealtime()
-                val info = MediaCodec.BufferInfo()
-                val chunk = ByteArray(65536)
-                while (!outputDone) {
-                    if (Thread.currentThread().isInterrupted) error("Decoding interrupted")
-                    if (!inputDone) {
-                        val index = decoder.dequeueInputBuffer(TIMEOUT_US)
-                        if (index >= 0) {
-                            val buf = decoder.getInputBuffer(index) ?: error("No decoder input buffer")
-                            buf.clear()
-                            val n = extractor.readSampleData(buf, 0)
-                            if (n < 0) {
-                                decoder.queueInputBuffer(index, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                inputDone = true
-                            } else {
-                                require(extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_ENCRYPTED == 0) {
-                                    "Encrypted audio is not supported"
-                                }
-                                decoder.queueInputBuffer(index, 0, n, extractor.sampleTime.coerceAtLeast(0L), 0)
-                                extractor.advance()
-                            }
-                            lastProgress = SystemClock.elapsedRealtime()
+            val c=try { start(true) } catch(_: Exception) { start(false) }
+            codec=c
+            var fedEnd=false
+            var actual: PcmFormat?=null
+            var begun=false
+            val info=MediaCodec.BufferInfo()
+            val out=buffer()
+            var last=SystemClock.elapsedRealtime()
+            while(true) {
+                sink.checkActive()
+                if(!fedEnd) {
+                    val slot=c.dequeueInputBuffer(0)
+                    if(slot>=0) {
+                        val b=requireNotNull(c.getInputBuffer(slot)); b.clear()
+                        val n=ex.readSampleData(b,0)
+                        require(ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_ENCRYPTED==0 || n<0) { "Encrypted track" }
+                        if(n<0) {
+                            c.queueInputBuffer(slot,0,0,0,MediaCodec.BUFFER_FLAG_END_OF_STREAM); fedEnd=true
+                        } else {
+                            c.queueInputBuffer(slot,0,n,ex.sampleTime.coerceAtLeast(0),0); ex.advance()
                         }
+                        last=SystemClock.elapsedRealtime()
                     }
-                    val index = decoder.dequeueOutputBuffer(info, TIMEOUT_US)
-                    when {
-                        index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            val next = pcm(decoder.outputFormat)
-                            require(actual == null || actual == next || bytes == 0L) { "PCM format changed during playback" }
-                            actual = next
-                            lastProgress = SystemClock.elapsedRealtime()
+                }
+                val slot=c.dequeueOutputBuffer(info,2000)
+                if(slot==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || (slot>=0 && actual==null)) {
+                    val next=outputFormat(c.outputFormat)
+                    require(!begun || actual==next) { "Decoder changed PCM format during playback" }
+                    actual=next
+                }
+                if(slot>=0) {
+                    try {
+                        val p=requireNotNull(actual)
+                        if(!begun) {
+                            MusicDiagnostics.source(sourceFormat,sourceRate,if(p.floating) "Float32" else "PCM${p.bits} → Float32")
+                            sink.begin(p.rate,(requestedUs*p.rate/1e6).roundToLong(),duration); begun=true
                         }
-                        index >= 0 -> {
-                            try {
-                                if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                                    val p = actual ?: pcm(decoder.outputFormat).also { actual = it }
-                                    require(info.size % p.frameBytes == 0) { "Invalid PCM frame size" }
-                                    require((bytes + info.size) / (p.bits / 8) <= MAX_SAMPLES) { "Audio file exceeds playback memory limit" }
-                                    val buffer = decoder.getOutputBuffer(index) ?: error("No decoder output buffer")
-                                    buffer.position(info.offset)
-                                    buffer.limit(info.offset + info.size)
-                                    while (buffer.hasRemaining()) {
-                                        val n = minOf(chunk.size, buffer.remaining())
-                                        buffer.get(chunk, 0, n)
-                                        output.write(chunk, 0, n)
-                                    }
-                                    bytes += info.size
-                                }
-                                outputDone = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                                lastProgress = SystemClock.elapsedRealtime()
-                            } finally {
-                                decoder.releaseOutputBuffer(index, false)
+                        if(info.size>0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG==0) {
+                            val b=requireNotNull(c.getOutputBuffer(slot))
+                            require(info.size%p.stride==0)
+                            val frames=info.size/p.stride
+                            val skip=if(requestedUs==0L) 0 else
+                                ((requestedUs-info.presentationTimeUs).coerceAtLeast(0)*p.rate/1e6).roundToLong().coerceAtMost(frames.toLong()).toInt()
+                            b.limit(info.offset+info.size); b.position(info.offset+skip*p.stride)
+                            while(b.hasRemaining()) {
+                                val n=minOf(CHUNK,b.remaining()/p.stride)
+                                p.stereo(b,out,n); sink.write(out,n)
                             }
                         }
-                    }
-                    check(SystemClock.elapsedRealtime() - lastProgress < 15_000) { "Audio decoder stalled" }
+                        if(info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM!=0) return
+                    } finally { c.releaseOutputBuffer(slot,false) }
+                    last=SystemClock.elapsedRealtime()
                 }
-                val p = actual ?: error("Decoder did not return PCM")
-                require(bytes > 0 && bytes % p.frameBytes == 0L) { "No complete audio frames" }
-                if (bytes and 1L != 0L) output.write(0)
-                output.seek(0)
-                output.write(header(p, bytes))
+                check(SystemClock.elapsedRealtime()-last<15000) { "Decoder stalled" }
             }
-        } catch (e: Exception) {
-            target.delete()
-            throw e
-        } finally {
-            codec?.let { c ->
-                runCatching { c.stop() }
-                runCatching { c.release() }
-            }
-            extractor.release()
+        } finally { try { codec?.release() } finally { ex.release() } }
+    }
+    private fun outputFormat(f: MediaFormat): PcmFormat {
+        val enc=if(f.containsKey(MediaFormat.KEY_PCM_ENCODING)) f.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                else AudioFormat.ENCODING_PCM_16BIT
+        val bits=when(enc) {
+            AudioFormat.ENCODING_PCM_16BIT -> 16
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> 24
+            AudioFormat.ENCODING_PCM_32BIT,AudioFormat.ENCODING_PCM_FLOAT -> 32
+            else -> error("Unsupported decoder PCM encoding $enc")
         }
+        return PcmFormat(f.getInteger(MediaFormat.KEY_SAMPLE_RATE), f.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+                         bits,enc==AudioFormat.ENCODING_PCM_FLOAT)
     }
 }

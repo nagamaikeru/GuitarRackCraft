@@ -131,6 +131,9 @@ WineVstPlugin::~WineVstPlugin() {
 
 void WineVstPlugin::activate(float sampleRate, uint32_t bufferSize) {
     if (active_.load()) return;
+    outputPrimed_ = false;
+    continuity_.reset();
+    underruns_.store(0, std::memory_order_relaxed);
     sampleRate_ = sampleRate;
     bufferSize_ = bufferSize ? bufferSize : 1024;
     interleaved_.assign(static_cast<size_t>(bufferSize_) * 2, 0.0f);
@@ -150,6 +153,8 @@ void WineVstPlugin::activate(float sampleRate, uint32_t bufferSize) {
         ring_.reset();
         return;
     }
+    ring_->raw()->music_sample_rate = static_cast<uint32_t>(sampleRate);
+    ring_->setMicActive(true);
     picker_ = std::make_unique<PickerChannel>(pickerPath);
     if (!picker_->valid()) {
         LOGW("WineVstPlugin[%s]: picker channel invalid; native picker disabled",
@@ -274,6 +279,45 @@ void WineVstPlugin::activate(float sampleRate, uint32_t bufferSize) {
          entry_.displayName.c_str(), guest_->pid(), sampleRate, bufferSize_);
 }
 
+bool WineVstPlugin::configureMusic(float rate, uint32_t frames) {
+    if (active_ && rate == sampleRate_ && frames == bufferSize_) return true;
+    bool wasActive = active_.load();
+    guitarrackcraft::PluginState state;
+    if (wasActive) {
+        state = saveState();
+        deactivate();
+    }
+    activate(rate, frames);
+    return active_ && (!wasActive || restoreState(state));
+}
+
+bool WineVstPlugin::processMusic(const float* const* in, float* const* out, uint32_t n) {
+    if (!ring_ || !active_ || n != 512 || interleaved_.size() < n*2) return false;
+    auto* shared = ring_->raw();
+    for (uint32_t i=0; i<n; ++i) {
+        interleaved_[2*i] = in[0][i]; interleaved_[2*i+1] = in[1][i];
+    }
+    // One request in flight, synchronous only on the render worker. A late
+    // response is never substituted for the next request after a timeout.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    const auto inHead = __atomic_load_n(&shared->audio_in_head, __ATOMIC_RELAXED);
+    const auto outTail = __atomic_load_n(&shared->audio_tail, __ATOMIC_RELAXED);
+    if (inHead != outTail || !vstpoc_ring_has_space(inHead,
+            __atomic_load_n(&shared->audio_in_tail, __ATOMIC_ACQUIRE), n)) return false;
+    if (ring_->pushInput(interleaved_.data(), n) != static_cast<int>(n)) return false;
+    while (__atomic_load_n(&shared->audio_head, __ATOMIC_ACQUIRE) - outTail < n) {
+        if (std::chrono::steady_clock::now() >= deadline ||
+            __atomic_load_n(&shared->stop_flag, __ATOMIC_ACQUIRE)) {
+            underruns_.fetch_add(1);
+            LOGE("Music guest stalled at %.0f Hz, input head %llu", sampleRate_,
+                 static_cast<unsigned long long>(inHead));
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+    }
+    return ring_->pullAudio(out[0], out[1], n) == static_cast<int>(n);
+}
+
 void WineVstPlugin::deactivate() {
     if (!active_.exchange(false)) return;
     if (ring_) ring_->signalStop();
@@ -317,7 +361,10 @@ void WineVstPlugin::process(const float* const* inputs,
 
     // 1) push input into wine — interleave stereo into the reusable buffer.
     if (interleaved_.size() < static_cast<size_t>(numFrames) * 2) {
-        interleaved_.assign(static_cast<size_t>(numFrames) * 2, 0.0f);
+        continuity_.process(outputs[0], outputs[1], numFrames, false);
+        outputPrimed_ = false;
+        underruns_.fetch_add(1, std::memory_order_relaxed);
+        return;
     }
     const float* inL = inputs[0];
     const float* inR = inputs[1] ? inputs[1] : inputs[0];   // mono → dup
@@ -325,20 +372,37 @@ void WineVstPlugin::process(const float* const* inputs,
         interleaved_[2 * i + 0] = inL ? inL[i] : 0.0f;
         interleaved_[2 * i + 1] = inR ? inR[i] : 0.0f;
     }
-    ring_->pushInput(interleaved_.data(), static_cast<int32_t>(numFrames));
+    const auto* shm = ring_->raw();
+    const uint64_t inHead = __atomic_load_n(&shm->audio_in_head, __ATOMIC_RELAXED);
+    const uint64_t inTail = __atomic_load_n(&shm->audio_in_tail, __ATOMIC_ACQUIRE);
+    const uint64_t used = inHead - inTail;
+    // Never append a partial block when the guest cannot keep up.
+    const int32_t pushed = used <= VSTPOC_AUDIO_RING_FRAMES &&
+        numFrames <= VSTPOC_AUDIO_RING_FRAMES - used
+        ? ring_->pushInput(interleaved_.data(), static_cast<int32_t>(numFrames)) : 0;
+    if (pushed != static_cast<int32_t>(numFrames)) underruns_.fetch_add(1, std::memory_order_relaxed);
 
-    // 2) pull processed output. There's a ≥1-block round-trip latency by
-    //    design; pulled < numFrames is expected at startup and on any
-    //    transient stall. Zero-fill the gap (don't reuse stale data) and
-    //    bump the underrun counter. Never zero-pad inputs upstream.
-    const int32_t pulled = ring_->pullAudio(outputs[0], outputs[1], static_cast<int32_t>(numFrames));
-    if (pulled < static_cast<int32_t>(numFrames)) {
-        for (int32_t i = pulled; i < static_cast<int32_t>(numFrames); ++i) {
-            outputs[0][i] = 0.0f;
-            if (outputs[1]) outputs[1][i] = 0.0f;
+    // Music playback tolerates latency. Accumulate several processed blocks
+    // before pulling; on starvation re-prime instead of consuming fragments.
+    const uint64_t head = __atomic_load_n(&shm->audio_head, __ATOMIC_ACQUIRE);
+    const uint64_t tail = __atomic_load_n(&shm->audio_tail, __ATOMIC_RELAXED);
+    const uint64_t available = head - tail;
+    const uint64_t target = std::min<uint64_t>(VSTPOC_AUDIO_RING_FRAMES / 2,
+                                               std::max<uint64_t>(8192, numFrames * 4ULL));
+    if (!outputPrimed_ && available >= target) outputPrimed_ = true;
+    int32_t pulled = 0;
+    if (outputPrimed_) {
+        if (available >= numFrames) {
+            pulled = ring_->pullAudio(outputs[0], outputs[1], static_cast<int32_t>(numFrames));
+        } else {
+            outputPrimed_ = false;
+            underruns_.fetch_add(1, std::memory_order_relaxed);
         }
-        underruns_.fetch_add(1, std::memory_order_relaxed);
     }
+    const bool complete = pulled == static_cast<int32_t>(numFrames);
+    if (!complete) outputPrimed_ = false;
+    continuity_.process(outputs[0], outputs[1], numFrames, complete);
+
 }
 
 int32_t WineVstPlugin::getEditorWidth() const {

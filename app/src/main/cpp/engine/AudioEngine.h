@@ -23,11 +23,19 @@
 #include <oboe/Oboe.h>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 #include "plugin/PluginChain.h"
 #include "AudioRecorder.h"
+#include "StereoFifo.h"
+#include "MusicGain.h"
+#include "MusicTelemetry.h"
+#include <array>
+#include <chrono>
+#include "HeadphoneEq.h"
+#include <thread>
 
 namespace guitarrackcraft {
 
@@ -67,7 +75,7 @@ public:
     /**
      * Get current sample rate.
      */
-    float getSampleRate() const { return sampleRate_; }
+    float getSampleRate() const { return sampleRate_.load(); }
 
     /**
      * Get actual callback frame count (buffer size used by the audio callback).
@@ -116,12 +124,12 @@ public:
     int32_t getXRunCount() const;
 
     /**
-     * True if input has clipped (peak >= 0.99).
+     * True if input has clipped (peak above full scale).
      */
     bool isInputClipping() const;
 
     /**
-     * True if output has clipped (peak >= 0.99).
+     * True if output has clipped (peak above full scale).
      */
     bool isOutputClipping() const;
 
@@ -142,28 +150,28 @@ public:
      */
     AudioRecorder& getRecorder() { return recorder_; }
 
-    // --- WAV real-time playback ---
-
-    /**
-     * Load a WAV file for playback. Engine must be running (sample rate known).
-     * Converts to mono and resamples to engine rate.
-     * @return true on success
-     */
-    bool loadWav(const std::string& path);
-
-    /**
-     * Unload the current WAV and stop playback.
-     */
+    bool beginMusic(int64_t token, int rate, int64_t startFrame, double duration, int device, int prefetchMs=100, int outputFrames=2048, bool live=false);
+    int offerMusic(int64_t token, const float* stereo, uint32_t frames);
+    void endMusic(int64_t token);
     void unloadWav();
-
     void wavPlay();
     void wavPause();
-    void wavSeekToFrame(size_t frame);
-
-    double getWavDurationSec() const;
-    double getWavPositionSec() const;
-    bool isWavPlaying() const;
-    bool isWavLoaded() const;
+    bool isWavPlaying() const { return playing_.load(); }
+    bool isWavLoaded() const { return loaded_.load(); }
+    double getWavDurationSec() const { return duration_.load(); }
+    double getWavPositionSec() const { return double(position_.load()) / sampleRate_.load(); }
+    bool reopenRoute(int device);
+    int32_t reportedDeviceId() const;
+    void muteRoute() { routeMuted_.store(true); }
+    bool setEq(EqSpec spec, int intendedRate);
+    int error() const { return error_.load(); }
+    uint32_t buffered() const { return outputQueue_.available(); }
+    uint32_t sourceBuffered() const { return inputQueue_.available(); }
+    uint64_t starvations() const { return telemetry_.starved.load(); }
+    void setMusicGains(float inputDb, float outputDb);
+    std::array<int64_t,46> diagnostics() const;
+    void resetDiagnostics();
+    void noteCaptureOverrun() { telemetry_.overrun.fetch_add(1, std::memory_order_relaxed); }
 
     // Oboe AudioStreamCallback implementation
     oboe::DataCallbackResult onAudioReady(
@@ -175,70 +183,52 @@ public:
     void onErrorAfterClose(oboe::AudioStream* oboeStream, oboe::Result error) override;
 
 private:
-    std::unique_ptr<oboe::AudioStream> inputStream_;
-    std::unique_ptr<oboe::AudioStream> outputStream_;
+    mutable std::recursive_mutex control_;
+    std::shared_ptr<oboe::AudioStream> outputStream_;
+    std::atomic<oboe::AudioStream*> endpoint_{nullptr};
     PluginChain chain_;
-    float sampleRate_;
-    int32_t inputDeviceId_ = 0;
-    int32_t outputDeviceId_ = 0;
-    int32_t requestedBufferFrames_ = 0;
-    uint32_t callbackFrameCount_ = 0;  // Power-of-2 frames per audio callback
-    std::atomic<bool> isRunning_;
-    std::atomic<bool> chainBypass_{false};  // skip chain processing (passthrough)
-
-    // Audio buffers for processing
-    std::vector<float> inputBuffer_;
-    std::vector<float> outputBufferLeft_;
-    std::vector<float> outputBufferRight_;
-    
-    // Temporary buffers for plugin chain
-    const float* inputPtrs_[2];
-    float* outputPtrs_[2];
-
-    // Level metering and CPU (written from audio thread, read from UI)
-    std::atomic<float> inputPeakLevel_{0.0f};
-    std::atomic<float> outputPeakLevel_{0.0f};
-    std::atomic<float> cpuLoad_{0.0f};
-    std::atomic<bool> inputClipping_{false};
-    std::atomic<bool> outputClipping_{false};
-    float inputPeakHold_{0.0f};
-    float outputPeakHold_{0.0f};
-
-    // Aggregated subprocess (wine VST) load + xruns. Sampled periodically
-    // from the audio callback (every ~1s) so the UI's getCpuLoad / xrun
-    // metrics include VSTs that run out-of-process. Without this, a Helix
-    // Native that's saturating the wine subprocess shows 1% CPU and 0
-    // xruns because the audio thread itself is idle — the wine subprocess
-    // is the bottleneck and it isn't measured here.
-    std::atomic<float>   vstCpuLoad_{0.0f};
-    std::atomic<int32_t> vstUnderruns_{0};
-    /** Per-plugin last-sampled jiffies counter, keyed by subprocess pid.
-     *  Lives in audio-callback context — only touched at periodic-sample
-     *  cadence (not every callback). */
-    std::unordered_map<int, uint64_t> vstLastJiffies_;
-    /** Wall-time when vstLastJiffies_ was last updated (clock_gettime ns). */
-    uint64_t vstLastSampleNs_{0};
-    /** Audio-callback counter so we sample subprocesses every N callbacks
-     *  (~1Hz) rather than every block — reading /proc is cheap but not
-     *  free, and the value is for human-facing UI. */
-    uint32_t vstSampleCounter_{0};
-
-    static constexpr float kClippingThreshold = 0.99f;
-    static constexpr float kPeakDecay = 0.95f;
-
-    // WAV playback state (read in callback; written from load/seek/play/pause)
-    std::vector<float> wavBuffer_;
-    std::atomic<size_t> wavPositionFrames_{0};
-    std::atomic<bool> wavPlaying_{false};
-    std::atomic<bool> wavBypassChain_{true};  // true = WAV plays raw (backing track), false = through effects
-    size_t wavLengthFrames_{0};
-
+    std::atomic<float> sampleRate_;
+    int32_t outputDeviceId_ = 0, requestedBufferFrames_ = 1024;
+    std::atomic<uint32_t> callbackFrameCount_{1024};
+    std::atomic<bool> isRunning_, chainBypass_{false}, wavBypassChain_{false};
+    std::atomic<float> inputPeakLevel_{0}, outputPeakLevel_{0}, cpuLoad_{0};
+    std::atomic<bool> inputClipping_{false}, outputClipping_{false};
+    std::atomic<bool> routeMuted_{false}, serving_{false}, workerOn_{false};
+    std::atomic<unsigned> readers_{0};
+    static constexpr uint32_t kQueueCapacity = 524288;
+    StereoFifo<kQueueCapacity> inputQueue_, outputQueue_;
+    uint32_t sourceLimit_ = 32768;
+    uint32_t primeTarget_ = 2048, renderTarget_ = 8192;
+    int outputBufferRequest_ = 2048;
+    std::atomic<int> streamRate_{0}, hardwareRate_{0}, androidCapacity_{0}, androidBuffer_{0}, vstRate_{0};
+    std::atomic<uint32_t> warmupFrames_{2048};
+    std::atomic<float> inputGain_{1}, outputGain_{1};
+    SmoothGain inRamp_, outRamp_;
+    MusicTelemetry telemetry_;
+    std::atomic<int> xRunBaseline_{0};
+    std::chrono::steady_clock::time_point lastCallback_{};
+    int32_t lastCallbackFrames_=0;
+    bool startedOutput_=false;
+    OutputEnvelope envelope_;
+    std::thread worker_;
+    std::atomic<bool> playing_{false}, loaded_{false}, eof_{false}, renderedEnd_{false};
+    std::atomic<int64_t> position_{0};
+    std::atomic<double> duration_{0};
+    std::atomic<int> error_{0};
+    int64_t token_ = 0;
+    int chainRate_ = 0;
+    bool primed_ = false;
+    EqSpec eqSpec_;
+    std::unique_ptr<HeadphoneEq> eq_, pendingEq_, retiredEq_;
+    std::mutex eqMutex_;
+    void render();
+    void quiesce();
+    bool openAt(int rate, int device);
     AudioRecorder recorder_;
 
     bool createAudioStreams(float sampleRate);
     void closeStreams();
-    void resampleToEngineRate(const std::vector<float>& src, uint32_t srcRate,
-                              std::vector<float>& dst);
+
 };
 
 } // namespace guitarrackcraft

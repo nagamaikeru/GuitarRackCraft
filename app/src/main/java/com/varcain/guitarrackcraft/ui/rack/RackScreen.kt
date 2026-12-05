@@ -267,6 +267,11 @@ fun RackScreen(
 
     val isEngineRunning by viewModel.isEngineRunning.collectAsState()
     val latencyMs by viewModel.latencyMs.collectAsState()
+    var showMusicGain by rememberSaveable { mutableStateOf(false) }
+    if(showMusicGain) MusicGainDialog(
+        onDismiss={ showMusicGain=false },
+        resetClipping={ viewModel.resetClipping() }
+    )
     val inputLevel by viewModel.inputLevel.collectAsState()
     val outputLevel by viewModel.outputLevel.collectAsState()
     val cpuLoad by viewModel.cpuLoad.collectAsState()
@@ -318,41 +323,21 @@ fun RackScreen(
 
     val scope = rememberCoroutineScope()
     val wavFilePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        uri?.let { selectedUri ->
-            scope.launch {
-                val cacheFile = File(context.cacheDir, "wav_playback_${System.currentTimeMillis()}.wav")
-                try {
-                    withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(selectedUri)?.use { input ->
-                            cacheFile.outputStream().use { output ->
-                                input.copyTo(output)
-                            }
-                        }
-                    }
-                    val fileName = selectedUri.lastPathSegment ?: cacheFile.name
-                    viewModel.loadWav(cacheFile.absolutePath, fileName)
-                } catch (e: Exception) {
-                    viewModel.loadWav("")
-                }
-            }
+        uri?.let {
+            runCatching { context.contentResolver.takePersistableUriPermission(it, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            viewModel.loadWav(it.toString(), it.lastPathSegment?.substringAfterLast('/'))
         }
     }
 
     // Poll WAV position and handle repeat
     LaunchedEffect(wavLoaded) {
         while (wavLoaded) {
-            viewModel.updateWavPosition()
-            delay(200)
+            if (com.varcain.guitarrackcraft.MainActivity.rackVisible) viewModel.updateWavPosition()
+            delay(250)
         }
     }
-    LaunchedEffect(isWavPlaying, wavRepeat, wavPositionSec, wavDurationSec) {
-        if (!isWavPlaying && wavRepeat && wavLoaded && wavDurationSec > 0 && wavPositionSec >= wavDurationSec - 0.3) {
-            viewModel.wavRestart()
-        }
-    }
-
     var showPresetSheet by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -432,6 +417,7 @@ fun RackScreen(
                                         label = "In",
                                         level = inputLevel,
                                         clipping = inputClipping,
+                                        onGainTap = { showMusicGain=true },
                                         onClippingTap = { viewModel.resetClipping() }
                                     )
                                 }
@@ -445,6 +431,7 @@ fun RackScreen(
                                         label = "Out",
                                         level = outputLevel,
                                         clipping = outputClipping,
+                                        onGainTap = { showMusicGain=true },
                                         onClippingTap = { viewModel.resetClipping() }
                                     )
                                 }
@@ -536,6 +523,34 @@ fun RackScreen(
                                 expanded = showOverflowMenu,
                                 onDismissRequest = { showOverflowMenu = false }
                             ) {
+                                DropdownMenuItem(
+                                    text = { Text("Playback gain") },
+                                    onClick = { showOverflowMenu=false; showMusicGain=true }
+                                )
+                                if (com.varcain.guitarrackcraft.BuildConfig.HAS_VST_HOST) {
+                                    DropdownMenuItem(
+                                        text = { Text("Check for Updates") },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            context.startActivity(Intent().setClassName(context,
+                                                "com.varcain.guitarrackcraft.update.UpdateActivity"))
+                                        }
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("Diagnostics") },
+                                    onClick = {
+                                        showOverflowMenu=false
+                                        context.startActivity(Intent(context, com.varcain.guitarrackcraft.engine.DiagnosticsActivity::class.java))
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Music input & headphone EQ") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        context.startActivity(android.content.Intent(context, com.varcain.guitarrackcraft.engine.MusicSettingsActivity::class.java))
+                                    }
+                                )
                                 DropdownMenuItem(
                                     text = { Text("Settings") },
                                     onClick = {
@@ -680,7 +695,7 @@ fun RackScreen(
             durationSec = wavDurationSec,
             isPlaying = isWavPlaying,
             repeat = wavRepeat,
-            onLoadWav = { wavFilePickerLauncher.launch("audio/*") },
+            onLoadWav = { wavFilePickerLauncher.launch(arrayOf("audio/*", "application/octet-stream")) },
             onLoadRecordings = { showRecordingPicker = true },
             onPlayPause = { if (isWavPlaying) viewModel.wavPause() else viewModel.wavPlay() },
             onRestart = { viewModel.wavRestart() },
@@ -1097,9 +1112,12 @@ private fun VuMeter(
     label: String,
     level: Float,
     clipping: Boolean,
+    onGainTap: () -> Unit,
     onClippingTap: () -> Unit
 ) {
     val barHeight = 6.dp
+    val db=if(level>0 && level.isFinite()) 20*kotlin.math.log10(level) else -60f
+    val fill=((db+60)/60).coerceIn(0f,1f)
     val trackColor = MaterialTheme.colorScheme.surfaceVariant
     val green = Color(0xFF4CAF50)
     val yellow = Color(0xFFFFC107)
@@ -1113,7 +1131,9 @@ private fun VuMeter(
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
-                text = label,
+                text = "$label ${peakDbfs(level)}",
+                modifier = Modifier.clickable(onClick=onGainTap),
+                maxLines = 1,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1127,7 +1147,7 @@ private fun VuMeter(
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
-                        .fillMaxWidth(level.coerceIn(0f, 1f))
+                        .fillMaxWidth(fill)
                         .background(
                             brush = Brush.horizontalGradient(
                                 colors = listOf(green, yellow, red),

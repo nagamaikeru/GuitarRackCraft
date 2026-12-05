@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package com.varcain.guitarrackcraft.engine
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.ServiceConnection
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import rikka.shizuku.Shizuku
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal class LoopbackInput(private val ctx: Context, private val pkg: String, formatIndex: Int,
+    private val message: (String)->Unit,private val terminated: (String)->Unit) : MusicCapture {
+    private val f=CaptureFormats.candidates[formatIndex.coerceIn(CaptureFormats.candidates.indices)]
+    private val active=AtomicBoolean(true)
+    private val closed=AtomicBoolean(false)
+    private val main=Handler(Looper.getMainLooper())
+    private val queue=ArrayBlockingQueue<ByteArray>(LoopbackProtocol.QUEUE_BLOCKS)
+    private val args=Shizuku.UserServiceArgs(ComponentName(ctx,MusicLoopbackService::class.java))
+        .processNameSuffix("music_exclusive_v3").daemon(false).version(3)
+    @Volatile private var token=0L
+    @Volatile private var ready=false
+    @Volatile private var bound=false
+    @Volatile private var worker: Thread?=null
+    @Volatile private var service: IMusicLoopback?=null
+    @Volatile override var monitoring=false
+        private set
+    @Volatile override var routeAvailable=true
+        set(value) { field=value; if(!value) fail("Exclusive output lost. Restoring original audio.") }
+    private val dead=Shizuku.OnBinderDeadListener { fail("Shizuku disconnected") }
+    private val callback=object: ILoopbackEvents.Stub() {
+        override fun ready(sampleRate: Int, encoding: Int): Boolean {
+            if(!active.get() || !routeAvailable || sampleRate!=f.rate || encoding!=f.encoding) return false
+            ready=true
+            MusicDiagnostics.event("loopback","policy and sink ready rate=$sampleRate encoding=$encoding; acoustic output unverified")
+            return true
+        }
+        override fun pcm(block: ByteArray): Boolean {
+            if(!active.get() || !ready || !routeAvailable || !LoopbackProtocol.blockValid(block.size,f.frameBytes)) return false
+            val accepted=queue.offer(block)
+            if(!accepted) MusicDiagnostics.event("capture_overrun","exclusive IPC queue full; restoring original audio")
+            return accepted
+        }
+        override fun ended(reason: String) { fail("Exclusive route ended: "+reason.take(160)) }
+        override fun state(state: String) {
+            if(active.get()) {
+                MusicDiagnostics.event("loopback",state.take(160))
+                message(state.take(160))
+            }
+        }
+    }
+    private val connection=object: ServiceConnection {
+        override fun onServiceConnected(name: ComponentName,binder: IBinder) {
+            if(!active.get()) return
+            val remote=IMusicLoopback.Stub.asInterface(binder)
+            service=remote
+            // Do not block the UI on policy service calls.
+            Thread({ runCatching { remote.start(pkg,CaptureFormats.candidates.indexOf(f),callback) }
+                .onFailure { fail("Exclusive route start rejected: ${it.javaClass.simpleName}") } },"Music policy start").start()
+        }
+        override fun onServiceDisconnected(name: ComponentName) { fail("Exclusive policy service disconnected") }
+    }
+    override fun start() {
+        check(LiveInput.shizukuReady())
+        val uid=ctx.packageManager.getApplicationInfo(pkg,0).uid
+        require(LoopbackProtocol.isolatedUid(android.os.Process.myUid(),uid,ctx.packageManager.getPackagesForUid(uid)?.size ?: 0))
+        Shizuku.addBinderDeadListener(dead)
+        MusicDiagnostics.source("Shizuku exclusive loopback",f.rate,f.label)
+        val thread=Thread({ run() },"Music exclusive VST")
+        worker=thread; thread.start()
+    }
+    private fun run() {
+        try {
+            val device=MusicRoutes.find(ctx,true) ?: error("Selected output unavailable")
+            EqProfiles.apply(ctx,EqProfiles.load(ctx,device),f.rate)
+            if(!active.get()) return
+            val started=WavPlayer.beginLive(ctx,f.rate,device.id)
+            token=started
+            if(!active.get()) return
+            MusicRoutes.bind(device)
+            main.post {
+                if(active.get()) {
+                    try { bound=true; Shizuku.bindUserService(args,connection) }
+                    catch(e: Exception) { fail("Exclusive bind failed: ${e.javaClass.simpleName}") }
+                }
+            }
+            val raw=ByteBuffer.allocateDirect(LoopbackProtocol.MAX_BLOCK_BYTES).order(ByteOrder.nativeOrder())
+            val pcm=ByteBuffer.allocateDirect(LoopbackProtocol.MAX_BLOCK_BYTES*2).order(ByteOrder.nativeOrder())
+            val startup=SystemClock.elapsedRealtime()+35000L
+            var lastReport=SystemClock.elapsedRealtime()
+            var framesSeen=0L
+            var peak=0f
+            var invalid=0L
+            while(active.get()) {
+                val bytes=queue.poll(100,TimeUnit.MILLISECONDS)
+                if(bytes==null) {
+                    if(!monitoring && SystemClock.elapsedRealtime()>startup) error("Exclusive route did not deliver PCM")
+                    continue
+                }
+                if(!active.get() || !routeAvailable) break
+                val frames=bytes.size/f.frameBytes
+                raw.clear(); raw.put(bytes)
+                val out=if(f.floating) raw else pcm.also { CaptureFormats.toFloat32(raw,it,frames) }
+                for(i in 0 until frames*2) {
+                    val sample=out.getFloat(i*4)
+                    if(!sample.isFinite()) { invalid++; out.putFloat(i*4,0f) }
+                    else peak=maxOf(peak,kotlin.math.abs(sample))
+                }
+                if(!monitoring) {
+                    NativeEngine.getInstance().wavPlay()
+                    monitoring=true
+                    MusicDiagnostics.capture("processing exclusive ${f.label}")
+                    message("Processing exclusive · ${f.label}")
+                }
+                out.position(0)
+                val deadline=SystemClock.elapsedRealtime()+250L
+                WavPlayer.offer(started,out,frames) {
+                    if(!active.get() || !routeAvailable) false
+                    else {
+                        check(SystemClock.elapsedRealtime()<deadline) { "Exclusive render backpressure" }
+                        true
+                    }
+                }
+                framesSeen+=frames
+                val now=SystemClock.elapsedRealtime()
+                if(now-lastReport>=2000L) {
+                    MusicDiagnostics.event("capture_pcm","mode=shizuku-exclusive frames=$framesSeen peak=$peak nonFinite=$invalid queue=${queue.size} format=${f.label}")
+                    lastReport=now; framesSeen=0L; peak=0f; invalid=0L
+                }
+            }
+        } catch(e: Exception) {
+            if(active.get()) fail("Exclusive render stopped: ${e.javaClass.simpleName}")
+        } finally {
+            monitoring=false
+            if(token!=0L) WavPlayer.releaseLive(token)
+        }
+    }
+    private fun fail(reason: String) {
+        if(active.compareAndSet(true,false)) {
+            MusicDiagnostics.event("capture_failure",reason)
+            main.post { terminated(reason) }
+        }
+    }
+    override fun confirmOriginalSilent()=false
+    override fun reportOriginalAudible(): Boolean {
+        if(!active.get()) return false
+        MusicDiagnostics.event("loopback","listener reported original audible")
+        fail("Original audio audible on exclusive route; restoring original audio")
+        return true
+    }
+    override fun close() {
+        if(!closed.compareAndSet(false,true)) return
+        active.set(false); monitoring=false; queue.clear()
+        worker?.interrupt()
+        if(token!=0L) WavPlayer.releaseLive(token)
+        Shizuku.removeBinderDeadListener(dead)
+        val remote=service
+        service=null
+        // Destroy the owner process even if a synchronous callback or recorder stalls.
+        if(bound) {
+            runCatching { Shizuku.unbindUserService(args,connection,true) }
+            bound=false
+        }
+        if(remote!=null) Thread({ runCatching { remote.stop() } },"Music policy stop").start()
+        MusicDiagnostics.capture("inactive")
+        MusicDiagnostics.projection("inactive")
+    }
+}

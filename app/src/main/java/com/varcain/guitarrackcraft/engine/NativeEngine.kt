@@ -404,11 +404,21 @@ class NativeEngine private constructor() {
 
     // --- WAV real-time playback ---
 
-    external fun nativeLoadWav(path: String): Boolean
+    external fun nativeBeginMusic(token: Long, rate: Int, startFrame: Long, duration: Double, device: Int, prefetchMs: Int, outputFrames: Int, live: Boolean): Boolean
+    external fun nativeOfferMusic(token: Long, pcm: java.nio.ByteBuffer, offset: Int, frames: Int): Int
+    external fun nativeEndMusic(token: Long)
+    external fun nativeMusicRoute(device: Int): Boolean
+    external fun nativeMusicGains(input: Float, output: Float)
+    external fun nativeMusicReportedDevice(): Int
+    external fun nativeMusicDiagnostics(): LongArray
+    external fun nativeResetMusicDiagnostics()
+    external fun nativeCaptureOverrun()
+    external fun nativeMusicStats(): IntArray
+    external fun nativeMusicEq(enabled: Boolean, pre: Double, output: Double, bands: DoubleArray,
+                               irRate: Int, left: FloatArray, right: FloatArray, rate: Int): Boolean
     external fun nativeUnloadWav()
     external fun nativeWavPlay()
     external fun nativeWavPause()
-    external fun nativeWavSeek(positionSec: Double)
     external fun nativeGetWavDurationSec(): Double
     external fun nativeGetWavPositionSec(): Double
     external fun nativeIsWavPlaying(): Boolean
@@ -417,8 +427,14 @@ class NativeEngine private constructor() {
     external fun nativeSetWavBypassChain(bypass: Boolean)
 
     // Kotlin-friendly wrapper methods
-    fun setChainBypass(bypass: Boolean) = nativeSetChainBypass(bypass)
-    fun setWavBypassChain(bypass: Boolean) = nativeSetWavBypassChain(bypass)
+    fun setChainBypass(bypass: Boolean) {
+        nativeSetChainBypass(bypass)
+        MusicDiagnostics.event("host_bypass","chain=$bypass")
+    }
+    fun setWavBypassChain(bypass: Boolean) {
+        nativeSetWavBypassChain(bypass)
+        MusicDiagnostics.event("host_bypass","wav=$bypass")
+    }
 
     fun startEngine(sampleRate: Float = 48000f, inputDeviceId: Int = 0, outputDeviceId: Int = 0, bufferFrames: Int = 0): Boolean {
         return nativeStartEngine(sampleRate, inputDeviceId, outputDeviceId, bufferFrames)
@@ -482,6 +498,7 @@ class NativeEngine private constructor() {
 
     fun setParameter(pluginIndex: Int, portIndex: Int, value: Float) {
         nativeSetParameter(pluginIndex, portIndex, value)
+        if(value.isFinite()) MusicDiagnostics.event("host_parameter","slot=$pluginIndex port=$portIndex value=$value")
     }
 
     fun getParameter(pluginIndex: Int, portIndex: Int): Float {
@@ -516,12 +533,9 @@ class NativeEngine private constructor() {
     fun getRecordingDurationSec(): Double = nativeGetRecordingDurationSec()
 
     // WAV playback wrappers
-    fun loadWav(file: File): Boolean = nativeLoadWav(file.absolutePath)
-    fun loadWav(path: String): Boolean = nativeLoadWav(path)
     fun unloadWav() = nativeUnloadWav()
     fun wavPlay() = nativeWavPlay()
     fun wavPause() = nativeWavPause()
-    fun wavSeek(positionSec: Double) = nativeWavSeek(positionSec)
     fun getWavDurationSec(): Double = nativeGetWavDurationSec()
     fun getWavPositionSec(): Double = nativeGetWavPositionSec()
     fun isWavPlaying(): Boolean = nativeIsWavPlaying()

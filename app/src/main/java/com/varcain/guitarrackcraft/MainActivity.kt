@@ -19,14 +19,13 @@
 
 package com.varcain.guitarrackcraft
 
-import android.Manifest
-import android.content.pm.PackageManager
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -35,7 +34,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -43,6 +41,7 @@ import androidx.lifecycle.lifecycleScope
 import com.varcain.guitarrackcraft.debug.DebugHooks
 import com.varcain.guitarrackcraft.engine.AudioEngine
 import com.varcain.guitarrackcraft.engine.EngineInitHelper
+import com.varcain.guitarrackcraft.engine.LegacyMigrationGate
 import com.varcain.guitarrackcraft.ui.loading.PluginExtractScreen
 import com.varcain.guitarrackcraft.ui.navigation.AppNavigation
 import com.varcain.guitarrackcraft.ui.theme.GuitarRackCraftTheme
@@ -89,16 +88,34 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val requestPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        android.util.Log.d("MainActivity", "RECORD_AUDIO permission result: granted=$granted")
+    private var waitingForMigration=false
+    private var mountedRack=false
+    private val migration=registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        waitingForMigration=false
+        if (LegacyMigrationGate.needsDecision(this)) finish() else mountRack()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("waitingForMigration",waitingForMigration)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (LegacyMigrationGate.needsDecision(this)) {
+            waitingForMigration=true
+            if (savedInstanceState?.getBoolean("waitingForMigration") != true) {
+                migration.launch(Intent().setClassName(this,"com.varcain.guitarrackcraft.update.MigrationActivity"))
+            }
+            return
+        }
+        mountRack()
+    }
 
+    private fun mountRack() {
+        if (mountedRack) return
+        mountedRack=true
         // Handle auth callback if activity started via deep link
         handleAuthIntent(intent)
 
@@ -237,6 +254,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun prepareLv2AndInitEngine() {
+        if (EngineInitHelper.initialized) return
         extractLV2Assets()
         EngineInitHelper.initEngine(this) { extracted, total ->
             extractedCount = extracted
@@ -244,12 +262,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            android.util.Log.d("MainActivity", "RECORD_AUDIO not granted, requesting...")
-            requestPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
+    override fun onStart() {
+        super.onStart()
+        rackVisible = true
+    }
+
+    companion object {
+        @Volatile var rackVisible = false
+            private set
     }
 
     override fun onPause() {
@@ -259,6 +279,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        rackVisible = false
         android.util.Log.i("AudioLifecycle", "MainActivity.onStop (isFinishing=$isFinishing)")
     }
 
@@ -268,9 +289,9 @@ class MainActivity : ComponentActivity() {
         // When isFinishing() is false, the activity is being recreated (e.g. config change);
         // don't stop the engine so the new instance keeps the same running stream.
         android.util.Log.i("AudioLifecycle", "MainActivity.onDestroy (isFinishing=$isFinishing)")
-        if (isFinishing()) {
+        if (engineReady && isFinishing() && !com.varcain.guitarrackcraft.engine.MusicService.active) {
             android.util.Log.i("AudioLifecycle", "MainActivity.onDestroy (finishing) -> stopEngine()")
-            AudioEngine.stop()
+            Thread { if (!com.varcain.guitarrackcraft.engine.MusicService.active) AudioEngine.stop() }.start()
         }
     }
 }

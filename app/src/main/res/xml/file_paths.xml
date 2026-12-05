@@ -18,5 +18,7 @@
   along with Guitar RackCraft. If not, see <https://www.gnu.org/licenses/>.
 -->
 <paths>
+    <files-path name="music_update" path="music-update/ready/" />
+    <cache-path name="diagnostics" path="diagnostics/" />
     <files-path name="recordings" path="recordings/" />
 </paths>

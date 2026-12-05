@@ -195,6 +195,8 @@ typedef struct {
     uint64_t state_size;
     char     state_path[VSTPOC_STATE_PATH_LEN];
     char     state_message[VSTPOC_STATE_MESSAGE_LEN];
+    // Written before launching the guest. Appended to keep preceding offsets stable.
+    uint32_t music_sample_rate;
 } VstpocShared;
 
 /* Native file-picker channel — lives in its OWN mmap file
