@@ -128,6 +128,7 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                         "shell_attribution_mismatch","shell_context_permission",
                         "loopback_buffer_unsupported","loopback_policy_registration_failed",
                         "loopback_sink_unavailable","loopback_sink_format_mismatch",
+                        "loopback_record_permission_missing","loopback_registered_address_missing",
                         "loopback_sink_not_recording","loopback_client_rejected_format")) reason="$phase: $code"
                     if(cause is IllegalStateException && cause.message?.startsWith("Source")==true)
                         reason="$phase: source permission or identity rejected"

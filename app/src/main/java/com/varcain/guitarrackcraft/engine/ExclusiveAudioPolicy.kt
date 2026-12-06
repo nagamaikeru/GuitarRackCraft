@@ -54,6 +54,13 @@ internal class ExclusiveAudioPolicy(private val context: Context, private val ui
         val minBytes=AudioRecord.getMinBufferSize(format.rate,AudioFormat.CHANNEL_IN_STEREO,format.encoding)
         stage("buffer preflight result=$minBytes")
         check(minBytes>0) { "loopback_buffer_unsupported" }
+        stage("record permission preflight")
+        val granted=android.content.pm.PackageManager.PERMISSION_GRANTED
+        for(permission in listOf("android.permission.RECORD_AUDIO","android.permission.CAPTURE_AUDIO_OUTPUT")) {
+            val allowed=context.checkSelfPermission(permission)==granted
+            stage("record permission ${permission.substringAfterLast('.')} granted=$allowed")
+            check(allowed) { "loopback_record_permission_missing" }
+        }
         stage("mixing rule")
         val ruleType=Class.forName("android.media.audiopolicy.AudioMixingRule")
         val builderType=Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
@@ -87,9 +94,29 @@ internal class ExclusiveAudioPolicy(private val context: Context, private val ui
         if(result==0) registered=p
         stage("registerAudioPolicy result=$result")
         check(result==0) { "loopback_policy_registration_failed" }
-        stage("createAudioRecordSink")
-        val r=policyType.getMethod("createAudioRecordSink",mixType).invoke(p,mix) as? AudioRecord
-            ?: error("loopback_sink_unavailable")
+        // AOSP's createAudioRecordSink uses a constructor whose implicit context
+        // is ActivityThread.currentApplication(), not the context of AudioPolicy.
+        // Use the verified, genuine shell context explicitly instead. The address
+        // is the registration of this exact selected-UID mix; never use a global
+        // or default submix address, and never change source capture policy.
+        stage("resolve registered mix address")
+        val address=mixType.getMethod("getRegistration").invoke(mix) as? String
+            ?: error("loopback_registered_address_missing")
+        check(address.isNotBlank()) { "loopback_registered_address_missing" }
+        val sourceType=Class.forName("android.media.MediaRecorder\$AudioSource")
+        val source=sourceType.getField("REMOTE_SUBMIX").getInt(null)
+        val ab=AudioAttributes.Builder()
+        val attributesType=AudioAttributes.Builder::class.java
+        attributesType.getMethod("setInternalCapturePreset",Int::class.javaPrimitiveType).invoke(ab,source)
+        attributesType.getMethod("addTag",String::class.java).invoke(ab,"addr=$address")
+        val inputFormat=AudioFormat.Builder().setSampleRate(format.rate)
+            .setEncoding(format.encoding).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build()
+        stage("createAudioRecord explicit verified context")
+        val rb=AudioRecord.Builder().setContext(context).setAudioFormat(inputFormat)
+            .setBufferSizeInBytes(minBytes)
+        AudioRecord.Builder::class.java.getMethod("setAudioAttributes",AudioAttributes::class.java)
+            .invoke(rb,ab.build())
+        val r=rb.build()
         record=r
         stage("sink state=${r.state} rate=${r.sampleRate} channels=${r.channelCount} encoding=${r.audioFormat}")
         check(r.state==AudioRecord.STATE_INITIALIZED && r.sampleRate==format.rate &&
