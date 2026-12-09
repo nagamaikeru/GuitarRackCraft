@@ -17,13 +17,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal class LoopbackInput(private val ctx: Context, private val pkg: String, formatIndex: Int,
     private val message: (String)->Unit,private val terminated: (String)->Unit) : MusicCapture {
-    private val f=CaptureFormats.candidates[formatIndex.coerceIn(CaptureFormats.candidates.indices)]
+    private val selectedIndex=CaptureFormats.exclusiveIndex(formatIndex)
+    private val f=CaptureFormats.exclusiveCandidates[selectedIndex]
     private val active=AtomicBoolean(true)
     private val closed=AtomicBoolean(false)
     private val main=Handler(Looper.getMainLooper())
     private val queue=ArrayBlockingQueue<ByteArray>(LoopbackProtocol.QUEUE_BLOCKS)
     private val args=Shizuku.UserServiceArgs(ComponentName(ctx,MusicLoopbackService::class.java))
-        .processNameSuffix("music_exclusive_v4").daemon(false).version(4)
+        .processNameSuffix("music_exclusive_v5").daemon(false).version(5)
     @Volatile private var token=0L
     @Volatile private var ready=false
     @Volatile private var bound=false
@@ -61,7 +62,7 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
             val remote=IMusicLoopback.Stub.asInterface(binder)
             service=remote
             // Do not block the UI on policy service calls.
-            Thread({ runCatching { remote.start(pkg,CaptureFormats.candidates.indexOf(f),callback) }
+            Thread({ runCatching { remote.start(pkg,selectedIndex,callback) }
                 .onFailure { fail("Exclusive route start rejected: ${it.javaClass.simpleName}") } },"Music policy start").start()
         }
         override fun onServiceDisconnected(name: ComponentName) { fail("Exclusive policy service disconnected") }
@@ -80,8 +81,10 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
             val device=MusicRoutes.find(ctx,true) ?: error("Selected output unavailable")
             EqProfiles.apply(ctx,EqProfiles.load(ctx,device),f.rate)
             if(!active.get()) return
+            MusicDiagnostics.event("loopback","requested VST and output rate=${f.rate}")
             val started=WavPlayer.beginLive(ctx,f.rate,device.id)
             token=started
+            MusicDiagnostics.event("loopback","opened VST processing rate=${AudioEngine.getSampleRate().toInt()}")
             if(!active.get()) return
             MusicRoutes.bind(device)
             main.post {
@@ -97,6 +100,8 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
             var framesSeen=0L
             var peak=0f
             var invalid=0L
+            var nonzero=0L
+            var off16Grid=0L
             while(active.get()) {
                 val bytes=queue.poll(100,TimeUnit.MILLISECONDS)
                 if(bytes==null) {
@@ -110,7 +115,13 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
                 for(i in 0 until frames*2) {
                     val sample=out.getFloat(i*4)
                     if(!sample.isFinite()) { invalid++; out.putFloat(i*4,0f) }
-                    else peak=maxOf(peak,kotlin.math.abs(sample))
+                    else {
+                        peak=maxOf(peak,kotlin.math.abs(sample))
+                        if(sample!=0f) {
+                            nonzero++
+                            if(!CaptureFormats.onPcm16Grid(sample)) off16Grid++
+                        }
+                    }
                 }
                 if(!monitoring) {
                     NativeEngine.getInstance().wavPlay()
@@ -130,12 +141,12 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
                 framesSeen+=frames
                 val now=SystemClock.elapsedRealtime()
                 if(now-lastReport>=2000L) {
-                    MusicDiagnostics.event("capture_pcm","mode=shizuku-exclusive frames=$framesSeen peak=$peak nonFinite=$invalid queue=${queue.size} format=${f.label}")
-                    lastReport=now; framesSeen=0L; peak=0f; invalid=0L
+                    MusicDiagnostics.event("capture_pcm","mode=shizuku-exclusive frames=$framesSeen peak=$peak nonFinite=$invalid queue=${queue.size} format=${f.label} nonzero=$nonzero offPcm16Grid=$off16Grid")
+                    lastReport=now; framesSeen=0L; peak=0f; invalid=0L; nonzero=0L; off16Grid=0L
                 }
             }
         } catch(e: Exception) {
-            if(active.get()) fail("Exclusive render stopped: ${e.javaClass.simpleName}")
+            if(active.get()) fail("Exclusive render stopped at ${f.label}: ${e.javaClass.simpleName}; choose verified PCM16 compatibility if needed")
         } finally {
             monitoring=false
             if(token!=0L) WavPlayer.releaseLive(token)

@@ -24,7 +24,7 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
     override fun start(targetPackage: String, formatIndex: Int, events: ILoopbackEvents) {
         check(callerAllowed())
         check(used.compareAndSet(false,true)) { "Use a new service for each capture" }
-        require(formatIndex==CaptureFormats.exclusiveCompatibilityIndex)
+        require(formatIndex in CaptureFormats.exclusiveCandidates.indices)
         val uid=context.packageManager.getApplicationInfo(targetPackage,0).uid
         require(LoopbackProtocol.isolatedUid(owner,uid,context.packageManager.getPackagesForUid(uid)?.size ?: 0))
         val death=IBinder.DeathRecipient { requestStop(); exitProcess(0) }
@@ -51,7 +51,7 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                     Thread.sleep(100)
                 }
                 if(!running.get()) return@Thread
-                val f=CaptureFormats.candidates[formatIndex]
+                val f=CaptureFormats.exclusiveCandidates[formatIndex]
                 events.state("source preflight passed; exclusive format=${f.label}")
                 val r=p.open(f) { step ->
                     phase="route/$step"
@@ -64,6 +64,17 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                 phase="start sink state=${r.recordingState}"
                 check(r.recordingState==AudioRecord.RECORDSTATE_RECORDING) { "loopback_sink_not_recording" }
                 events.state("sink recording started")
+                fun formatReport(): String = runCatching {
+                    val config=r.activeRecordingConfiguration
+                    if(config==null) "record path format unavailable"
+                    else {
+                        val client=config.clientFormat
+                        val device=config.format
+                        "record path client=${client.sampleRate}/${client.encoding} device=${device.sampleRate}/${device.encoding}"
+                    }
+                }.getOrDefault("record path format unavailable")
+                var lastFormatReport=formatReport()
+                events.state(lastFormatReport)
                 check(events.ready(r.sampleRate,r.audioFormat)) { "loopback_client_rejected_format" }
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 val buffer=ByteBuffer.allocateDirect(LoopbackProtocol.MAX_BLOCK_BYTES).order(ByteOrder.nativeOrder())
@@ -73,6 +84,8 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                 var nextCheck=0L
                 var activeCount=0
                 var previousCount=-1
+                var lastSourceRates=""
+                var nextFormatCheck=0L
                 phase="capture"
                 while(running.get()) {
                     val now=SystemClock.elapsedRealtime()
@@ -84,6 +97,13 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                             previousCount=activeCount
                         }
                         nextCheck=now+100
+                    }
+                    if(now>=nextFormatCheck) {
+                        val report=formatReport()
+                        if(report!=lastFormatReport) { events.state(report); lastFormatReport=report }
+                        val rates=p.reportedSourceRates
+                        if(rates!=lastSourceRates) { events.state("source player reported rates=$rates"); lastSourceRates=rates }
+                        nextFormatCheck=now+2000
                     }
                     buffer.clear()
                     val bytes=r.read(buffer,buffer.capacity(),AudioRecord.READ_NON_BLOCKING)

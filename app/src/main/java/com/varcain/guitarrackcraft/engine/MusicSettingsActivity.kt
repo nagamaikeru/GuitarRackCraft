@@ -140,11 +140,16 @@ class MusicSettingsActivity : Activity() {
                 }
             }
         }
-        label(if(mode==2) "Exclusive compatibility format (VST processing remains Float32)" else "Preferred capture format")
-        val formats=spinner(CaptureFormats.candidates.map { it.label })
-        formats.setSelection(if(mode==2) CaptureFormats.exclusiveCompatibilityIndex else
+        label(if(mode==2) "Exclusive capture format (experimental high-resolution)" else "Preferred capture format")
+        val choices=if(mode==2) CaptureFormats.exclusiveCandidates else CaptureFormats.candidates
+        val formats=spinner(choices.mapIndexed { index,f ->
+            if(mode!=2) f.label else if(index==CaptureFormats.exclusiveCompatibilityIndex)
+                "${f.label} (verified compatibility)" else "${f.label} (experimental)"
+        })
+        formats.setSelection(if(mode==2) CaptureFormats.exclusiveIndex(
+            prefs.getInt("exclusivePreferredFormat",CaptureFormats.exclusiveCompatibilityIndex)) else
             prefs.getInt("capturePreferredFormat",0).coerceIn(0,CaptureFormats.candidates.lastIndex))
-        formats.isEnabled=mode!=2
+        if(mode==2) label("Requested format is not proof of lossless capture. Android may resample or convert. If an experimental format fails, stop and select 48000 Hz PCM16 (verified compatibility). VST uses Float32.")
         if(mode>=2) button("Grant Shizuku access") {
             runCatching {
                 check(Shizuku.pingBinder()) { "Start Shizuku with wireless debugging" }
@@ -160,7 +165,8 @@ class MusicSettingsActivity : Activity() {
             if(requestedShizuku && !LiveInput.shizukuReady()) { report("Shizuku ADB access is required for this mode"); return@button }
             val format=formats.selectedItemPosition.coerceAtLeast(0)
             val edit=prefs.edit().putString("package",requestedPackage)
-            if(mode!=2) {
+            if(mode==2) edit.putInt("exclusivePreferredFormat",CaptureFormats.exclusiveIndex(format))
+            else {
                 edit.putInt("capturePreferredFormat",format)
                 if(format!=prefs.getInt("capturePreferredFormat",0)) edit.remove("captureRetryFormat")
             }
@@ -171,7 +177,7 @@ class MusicSettingsActivity : Activity() {
                 AlertDialog.Builder(this).setTitle("Route selected app audio")
                     .setMessage("Process permitted media from this selected app through the rack. No screen sharing. Normal audio returns when stopped. This beta does not override a source app's capture restrictions.")
                     .setNegativeButton("Cancel",null)
-                    .setPositiveButton("Start") { _,_-> MusicService.loopback(this,selected) }.show()
+                    .setPositiveButton("Start") { _,_-> MusicService.loopback(this,selected,CaptureFormats.exclusiveIndex(format)) }.show()
             } else if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)
                 requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO),31)
             else consent()

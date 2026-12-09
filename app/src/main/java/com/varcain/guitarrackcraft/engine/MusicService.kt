@@ -107,7 +107,7 @@ class MusicService : Service() {
                     val pkg=requireNotNull(intent.getStringExtra("pkg"))
                     captureUidPackage=pkg
                     val version=++captureGeneration
-                    val format=CaptureFormats.exclusiveCompatibilityIndex
+                    val format=CaptureFormats.exclusiveIndex(intent.getIntExtra("exclusiveFormat",CaptureFormats.exclusiveCompatibilityIndex))
                     MusicDiagnostics.target(pkg,true,true)
                     MusicDiagnostics.projection("not required (exclusive loopback)")
                     val next=LoopbackInput(this,pkg,format,
@@ -312,8 +312,9 @@ class MusicService : Service() {
         fun stop(c: Context) { c.stopService(Intent(c,MusicService::class.java)) }
         fun confirmOriginalSilent(): Boolean = instance?.capture?.confirmOriginalSilent() ?: false
         fun reportOriginalAudible(): Boolean = instance?.capture?.reportOriginalAudible() ?: false
-        fun loopback(c: Context,pkg: String) {
-            c.startForegroundService(Intent(c,MusicService::class.java).setAction(LOOPBACK).putExtra("pkg",pkg))
+        fun loopback(c: Context,pkg: String,format: Int=CaptureFormats.exclusiveCompatibilityIndex) {
+            c.startForegroundService(Intent(c,MusicService::class.java).setAction(LOOPBACK)
+                .putExtra("pkg",pkg).putExtra("exclusiveFormat",CaptureFormats.exclusiveIndex(format)))
         }
         fun capture(c: Context,pkg: String,shizuku: Boolean,grant: Intent) {
             c.startForegroundService(Intent(c,MusicService::class.java).setAction(CAPTURE)

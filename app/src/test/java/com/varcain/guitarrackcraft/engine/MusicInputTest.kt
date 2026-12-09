@@ -84,6 +84,19 @@ class MusicInputTest {
         assertFalse(f.floating)
         assertEquals(4,f.frameBytes)
     }
+    @Test fun exclusiveHighResolutionDoesNotChangeLegacyOrder() {
+        assertEquals(4,CaptureFormats.candidates.size)
+        assertEquals(2,CaptureFormats.exclusiveIndex(-1))
+        assertEquals(2,CaptureFormats.exclusiveIndex(100))
+        assertEquals(listOf(88200,96000,176400,192000),CaptureFormats.exclusiveCandidates.drop(4).map { it.rate })
+        assertTrue(CaptureFormats.exclusiveCandidates.drop(4).all { it.floating && it.frameBytes==8 })
+    }
+    @Test fun pcm16GridIsOnlyASampleStatistic() {
+        assertTrue(CaptureFormats.onPcm16Grid(1f/32768f))
+        assertTrue(CaptureFormats.onPcm16Grid(-32767f/32768f))
+        assertFalse(CaptureFormats.onPcm16Grid(1f/8388608f))
+        assertFalse(CaptureFormats.onPcm16Grid(Float.NaN))
+    }
     @Test fun captureRotationAlignmentAndPcm16Channels() {
         assertEquals(listOf(2,3,0,1),CaptureFormats.order(2))
         assertFalse(CaptureFormats.aligned(-2,8))

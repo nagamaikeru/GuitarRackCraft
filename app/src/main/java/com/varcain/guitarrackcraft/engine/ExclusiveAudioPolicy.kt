@@ -23,6 +23,9 @@ internal class ExclusiveAudioPolicy(private val context: Context, private val ui
     private var registered: Any?=null
     private var record: AudioRecord?=null
     private val getUid=AudioPlaybackConfiguration::class.java.getMethod("getClientUid")
+    private val getRate=runCatching { AudioPlaybackConfiguration::class.java.getMethod("getSampleRate") }.getOrNull()
+    var reportedSourceRates="unknown"
+        private set
     private val usages=setOf(AudioAttributes.USAGE_MEDIA,AudioAttributes.USAGE_GAME,AudioAttributes.USAGE_UNKNOWN)
 
     fun sourceAllowed(pkg: String): Boolean {
@@ -36,6 +39,7 @@ internal class ExclusiveAudioPolicy(private val context: Context, private val ui
     fun permittedActiveCount(): Int {
         val configs=manager.activePlaybackConfigurations
         var count=0
+        val rates=sortedSetOf<Int>()
         for(c in configs) {
             val owner=getUid.invoke(c) as Int
             check(owner>=0) { "Playback identity unavailable" }
@@ -44,7 +48,10 @@ internal class ExclusiveAudioPolicy(private val context: Context, private val ui
                 "Selected player does not permit capture"
             }
             count++
+            val rate=runCatching { getRate?.invoke(c) as? Int }.getOrNull()
+            if(rate!=null && rate>0) rates.add(rate)
         }
+        reportedSourceRates=if(rates.isEmpty()) "unknown" else rates.joinToString(",")
         return count
     }
 
