@@ -11,11 +11,14 @@ enum class AudioFormat { Float };
 enum class Usage { Media };
 enum class Result { OK, Error };
 enum class DataCallbackResult { Continue, Stop };
+enum class StreamState { Uninitialized=0, Open=2, Started=4, Stopped=10, Closed=12 };
 inline const char* convertToText(Result) { return "mock"; }
 struct IntResult { explicit operator bool() const { return true; } int32_t value() const { return 0; } };
 inline int mockRate=48000, mockDevice=0, forcedRate=0;
 class AudioStream {
+    StreamState state=StreamState::Open;
 public:
+    StreamState getState() { return state; }
     AudioApi getAudioApi() { return AudioApi::AAudio; }
     SharingMode getSharingMode() { return SharingMode::Shared; }
     PerformanceMode getPerformanceMode() { return PerformanceMode::None; }
@@ -30,9 +33,9 @@ public:
     int64_t getFramesRead() { return 0; }
     IntResult getXRunCount() { return {}; }
     IntResult setBufferSizeInFrames(int32_t) { return {}; }
-    Result requestStart() { return Result::OK; }
-    Result stop() { return Result::OK; }
-    Result close() { return Result::OK; }
+    Result requestStart() { state=StreamState::Started; return Result::OK; }
+    Result stop() { state=StreamState::Stopped; return Result::OK; }
+    Result close() { state=StreamState::Closed; return Result::OK; }
 };
 class AudioStreamCallback {
 public:

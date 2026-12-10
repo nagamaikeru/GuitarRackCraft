@@ -4,6 +4,7 @@ package com.varcain.guitarrackcraft.engine
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.os.SystemClock
+import com.varcain.guitarrackcraft.BuildConfig
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.ArrayDeque
@@ -64,7 +65,11 @@ internal object MusicDiagnostics {
         "clippedInputBlocks","clippedOutputCallbacks",
         "chainBypass","wavBypassChain","nativePlaying","nativeRouteMuted","nativeLoaded",
         "renderedFrames","processedBlocks","bypassBlocks","deliveredFrames",
-        "prePluginPeakMicro","postPluginPeakMicro","deliveredPeakMicro","pluginDifferencePeakMicro","outputCallbacks"
+        "prePluginPeakMicro","postPluginPeakMicro","deliveredPeakMicro","pluginDifferencePeakMicro","outputCallbacks",
+        "outputStreamState","outputReused","outputStateAtReuse","outputOpenResult","outputStartResult",
+        "outputStreamGeneration","outputErrorBeforeClose","outputErrorAfterClose","outputErrorCount",
+        "outputLifetimeCallbacks","outputLastCallbackAgeMs","outputEngineRunning","outputServing","outputWorkerOn",
+        "inputQueueLimitFrames","outputRenderTargetFrames","offerRejectCode","outputStateBeforeClose","outputCallbacksAtOpen"
     )
 
     fun source(format: String, rate: Int, pcm: String) {
@@ -89,6 +94,7 @@ internal object MusicDiagnostics {
         val snapshot=JSONObject()
         for(i in keys.indices) snapshot.put(keys[i],nums.getOrElse(i){-1})
         snapshot.put("nativeTelemetryFields",nums.size)
+        snapshot.put("appVersion",BuildConfig.VERSION_NAME).put("appVersionCode",BuildConfig.VERSION_CODE)
         snapshot.put("targetApp",targetApp).put("targetMode",targetMode)
         snapshot.put("deviceManufacturer",android.os.Build.MANUFACTURER)
             .put("deviceModel",android.os.Build.MODEL).put("androidSdk",android.os.Build.VERSION.SDK_INT)
@@ -124,6 +130,19 @@ internal object MusicDiagnostics {
     fun event(kind: String,value: String) {
         if(recording) add(kind,JSONObject().put("value",value))
     }
+    // Immediate numeric snapshot, independent of 1-second samples. Do not export PCM,
+    // arbitrary exception messages, file names or stack traces from another app.
+    fun checkpoint(stage: String,queueBlocks: Int,detail: String="") {
+        if(!recording) return
+        val payload=JSONObject().put("stage",stage).put("queueBlocks",queueBlocks).put("detail",detail)
+            .put("appVersion",BuildConfig.VERSION_NAME).put("appVersionCode",BuildConfig.VERSION_CODE)
+        runCatching {
+            val nums=NativeEngine.getInstance().nativeMusicDiagnostics()
+            for(i in keys.indices) payload.put(keys[i],nums.getOrElse(i){-1})
+            payload.put("nativeTelemetryFields",nums.size)
+        }.onFailure { payload.put("snapshotError",it.javaClass.simpleName) }
+        add("output_checkpoint",payload)
+    }
     fun start() {
         synchronized(lock) {
             if(recording) return
@@ -148,7 +167,8 @@ internal object MusicDiagnostics {
     }
     fun export(): String {
         val exported=synchronized(lock) {
-            JSONObject().put("version",3).put("startedUnixMs",wallStart)
+            JSONObject().put("version",4).put("appVersion",BuildConfig.VERSION_NAME)
+                .put("appVersionCode",BuildConfig.VERSION_CODE).put("startedUnixMs",wallStart)
                 .put("expiredRecords",dropped).put("events",JSONArray(history.toList()))
                 .put("expiredCriticalRecords",criticalDropped).put("criticalEvents",JSONArray(criticalHistory.toList()))
         }

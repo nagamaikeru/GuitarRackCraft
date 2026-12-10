@@ -34,14 +34,18 @@ bool AudioEngine::start(float rate, int32_t, int32_t device, int32_t buffer) {
 }
 
 bool AudioEngine::openAt(int rate, int device) {
+    reusedOutput_=0; stateAtReuse_=-1;
     if (isRunning_ && chainRate_==rate && sampleRate_==rate && outputDeviceId_==device &&
         androidCapacity_>=outputBufferRequest_ && outputStream_ &&
         (!device || outputStream_->getDeviceId()==device)) {
+        reusedOutput_=1;
+        stateAtReuse_=static_cast<int>(outputStream_->getState());
         outputStream_->setBufferSizeInFrames(outputBufferRequest_);
         androidBuffer_=outputStream_->getBufferSizeInFrames();
         return true;
     }
     closeStreams();
+    lastOpenResult_=-9999; lastStartResult_=-9999;
     outputDeviceId_ = device;
     if (rate <= 0 || !createAudioStreams(rate)) { error_ = 2; return false; }
     if (chainRate_ != rate && recorder_.isRecording()) recorder_.stopRecording();
@@ -56,7 +60,9 @@ bool AudioEngine::openAt(int rate, int device) {
     sampleRate_ = static_cast<float>(rate);
     endpoint_ = outputStream_.get();
     isRunning_ = true;
-    if (outputStream_->requestStart() != oboe::Result::OK) {
+    const auto startResult=outputStream_->requestStart();
+    lastStartResult_=static_cast<int>(startResult);
+    if (startResult != oboe::Result::OK) {
         error_ = 2; closeStreams(); return false;
     }
     error_ = 0;
@@ -98,6 +104,7 @@ bool AudioEngine::beginMusic(int64_t token, int rate, int64_t startFrame, double
     warmupFrames_=primeTarget_;
     if (!openAt(rate, device)) return false;
     token_=token;
+    offerReject_=0;
     inputQueue_.clear(); outputQueue_.clear();
     position_=startFrame; duration_=duration;
     eof_=false; renderedEnd_=false; primed_=false; envelope_={}; error_=0;
@@ -117,7 +124,10 @@ bool AudioEngine::beginMusic(int64_t token, int rate, int64_t startFrame, double
 
 int AudioEngine::offerMusic(int64_t token, const float* pcm, uint32_t frames) {
     std::lock_guard lock(control_);
-    if (token!=token_ || !loaded_ || eof_ || error_==1) return -1;
+    if (token!=token_ || !loaded_ || eof_ || error_==1) {
+        offerReject_=token!=token_ ? 1 : !loaded_ ? 2 : eof_ ? 3 : 4;
+        return -1;
+    }
     const auto room=sourceLimit_-std::min(sourceLimit_,inputQueue_.available());
     if (!room && frames) telemetry_.producerWaits.fetch_add(1,std::memory_order_relaxed);
     return static_cast<int>(inputQueue_.push(pcm, std::min(frames,room)));
@@ -240,6 +250,9 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* stream,voi
     if (frames<=0) return oboe::DataCallbackResult::Continue;
     auto* dst=static_cast<float*>(buffer);
     telemetry_.callbacks.fetch_add(1,std::memory_order_relaxed);
+    lifetimeCallbacks_.fetch_add(1,std::memory_order_relaxed);
+    lastCallbackMs_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count(),std::memory_order_relaxed);
     readers_.fetch_add(1);
     if (!serving_ || !isRunning_ || endpoint_.load()!=stream || routeMuted_) {
         std::fill_n(dst,2u*frames,0.0f);
@@ -322,11 +335,17 @@ bool AudioEngine::reopenRoute(int device) {
     return ok;
 }
 void AudioEngine::onErrorBeforeClose(oboe::AudioStream* s,oboe::Result error) {
-    if (endpoint_==s) { routeMuted_=true; isRunning_=false; }
+    if (endpoint_==s) {
+        lastErrorBefore_=static_cast<int>(error); streamErrors_.fetch_add(1,std::memory_order_relaxed);
+        routeMuted_=true; isRunning_=false;
+    }
     LOGE("before close error=%s",oboe::convertToText(error));
 }
 void AudioEngine::onErrorAfterClose(oboe::AudioStream* s,oboe::Result error) {
-    if (endpoint_==s) { routeMuted_=true; isRunning_=false; }
+    if (endpoint_==s) {
+        lastErrorAfter_=static_cast<int>(error);
+        routeMuted_=true; isRunning_=false;
+    }
     LOGE("after close error=%s",oboe::convertToText(error));
 }
 
@@ -338,7 +357,10 @@ bool AudioEngine::createAudioStreams(float rate) {
      ->setUsage(oboe::Usage::Media)->setBufferCapacityInFrames(outputBufferRequest_)->setFramesPerCallback(requestedBufferFrames_)->setCallback(this);
     if (outputDeviceId_) b.setDeviceId(outputDeviceId_);
     auto result=b.openStream(outputStream_);
+    lastOpenResult_=static_cast<int>(result);
     if (result!=oboe::Result::OK || !outputStream_) return false;
+    streamGeneration_.fetch_add(1,std::memory_order_relaxed);
+    callbacksAtOpen_=lifetimeCallbacks_.load(std::memory_order_relaxed);
     const auto& s=outputStream_;
     if (s->getSampleRate()!=rate || s->getChannelCount()!=2 || s->getFormat()!=oboe::AudioFormat::Float ||
         (outputDeviceId_ && s->getDeviceId()!=outputDeviceId_)) {
@@ -359,7 +381,10 @@ bool AudioEngine::createAudioStreams(float rate) {
 
 void AudioEngine::closeStreams() {
     endpoint_=nullptr; isRunning_=false; streamRate_=0; hardwareRate_=0; androidCapacity_=0; androidBuffer_=0;
-    if (outputStream_) { outputStream_->stop(); outputStream_->close(); outputStream_.reset(); }
+    if (outputStream_) {
+        stateBeforeClose_=static_cast<int>(outputStream_->getState());
+        outputStream_->stop(); outputStream_->close(); outputStream_.reset();
+    }
 }
 AudioEngine::StreamInfo AudioEngine::getStreamInfo() const {
     std::lock_guard lock(control_);
@@ -397,8 +422,17 @@ void AudioEngine::setMusicGains(float inputDb,float outputDb) {
     if (std::isfinite(outputDb)) outputGain_=SmoothGain::fromDb(std::clamp(outputDb,-30.0f,12.0f));
 }
 
-std::array<int64_t,46> AudioEngine::diagnostics() const {
+std::array<int64_t,AudioEngine::kDiagnosticFields> AudioEngine::diagnostics() const {
     const int rate=static_cast<int>(sampleRate_.load());
+    // Never wait for the control lock while collecting an error snapshot.
+    std::unique_lock lock(control_,std::try_to_lock);
+    const int state=!lock ? -2 : outputStream_ ? static_cast<int>(outputStream_->getState()) : -1;
+    const int64_t sourceLimit=lock ? static_cast<int64_t>(sourceLimit_) : -1;
+    const int64_t renderTarget=lock ? static_cast<int64_t>(renderTarget_) : -1;
+    const auto last=lastCallbackMs_.load(std::memory_order_relaxed);
+    const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t callbackAge=last<0 ? -1 : std::max<int64_t>(0,now-last);
     const auto& t=telemetry_;
     const auto peakMicro=[](float v)->int64_t {
         return std::isfinite(v) ? static_cast<int64_t>(std::clamp(v,0.0f,1000000.0f)*1000000.0) : -1;
@@ -420,7 +454,12 @@ std::array<int64_t,46> AudioEngine::diagnostics() const {
         static_cast<int64_t>(t.renderedFrames.load()), static_cast<int64_t>(t.processedBlocks.load()),
         static_cast<int64_t>(t.bypassBlocks.load()), static_cast<int64_t>(t.deliveredFrames.load()),
         peakMicro(t.prePluginPeak.load()), peakMicro(t.postPluginPeak.load()), peakMicro(t.deliveredPeak.load()),
-        peakMicro(t.pluginDifferencePeak.load()), static_cast<int64_t>(t.callbacks.load())
+        peakMicro(t.pluginDifferencePeak.load()), static_cast<int64_t>(t.callbacks.load()),
+        state, reusedOutput_, stateAtReuse_, lastOpenResult_, lastStartResult_,
+        static_cast<int64_t>(streamGeneration_.load()), lastErrorBefore_, lastErrorAfter_,
+        static_cast<int64_t>(streamErrors_.load()), static_cast<int64_t>(lifetimeCallbacks_.load()), callbackAge,
+        isRunning_.load(), serving_.load(), workerOn_.load(), sourceLimit, renderTarget, offerReject_,
+        stateBeforeClose_, static_cast<int64_t>(callbacksAtOpen_.load())
     };
 }
 void AudioEngine::resetDiagnostics() {

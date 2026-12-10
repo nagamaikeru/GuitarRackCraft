@@ -79,6 +79,21 @@ int main() {
     assert(!e.isInputClipping() && e.isOutputClipping());
     e.resetDiagnostics();
     assert(e.starvations()==0 && !e.isOutputClipping());
+    // Record a stopped but cached endpoint without changing routing behavior.
+    auto before=e.diagnostics();
+    assert(before.size()==AudioEngine::kDiagnosticFields && before[46]==4 && before[50]==0);
+    assert(before[55]>0 && before[56]>=0);
+    oboe::mockStream->stop();
+    assert(e.beginMusic(21,48000,0,1,7,20,4096));
+    auto reused=e.diagnostics();
+    assert(reused[46]==10 && reused[47]==1 && reused[48]==10 && reused[51]==before[51]);
+    assert(reused[45]==0 && reused[55]==before[55]);
+    assert(e.offerMusic(20,input.data(),1)==-1 && e.diagnostics()[62]==1);
+    e.onErrorBeforeClose(oboe::mockStream,oboe::Result::Error);
+    e.onErrorAfterClose(oboe::mockStream,oboe::Result::Error);
+    auto failure=e.diagnostics();
+    assert(failure[52]==static_cast<int>(oboe::Result::Error) && failure[53]==failure[52]);
+    assert(failure[54]>0 && failure[57]==0);
     oboe::forcedRate=48000;
     assert(!e.beginMusic(9,44100,0,1,7)); assert(e.error()==2);
     e.stop();

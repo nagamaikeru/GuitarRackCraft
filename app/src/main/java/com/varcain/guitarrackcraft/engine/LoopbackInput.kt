@@ -77,13 +77,18 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
         worker=thread; thread.start()
     }
     private fun run() {
+        var phase="select_output"
         try {
             val device=MusicRoutes.find(ctx,true) ?: error("Selected output unavailable")
+            phase="configure_eq"
             EqProfiles.apply(ctx,EqProfiles.load(ctx,device),f.rate)
             if(!active.get()) return
             MusicDiagnostics.event("loopback","requested VST and output rate=${f.rate}")
+            phase="begin_live"
+            MusicDiagnostics.checkpoint("before_begin_live",queue.size)
             val started=WavPlayer.beginLive(ctx,f.rate,device.id)
             token=started
+            MusicDiagnostics.checkpoint("after_begin_live",queue.size)
             MusicDiagnostics.event("loopback","opened VST processing rate=${AudioEngine.getSampleRate().toInt()}")
             if(!active.get()) return
             MusicRoutes.bind(device)
@@ -103,12 +108,14 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
             var nonzero=0L
             var off16Grid=0L
             while(active.get()) {
+                phase="wait_pcm"
                 val bytes=queue.poll(100,TimeUnit.MILLISECONDS)
                 if(bytes==null) {
                     if(!monitoring && SystemClock.elapsedRealtime()>startup) error("Exclusive route did not deliver PCM")
                     continue
                 }
                 if(!active.get() || !routeAvailable) break
+                phase="convert_pcm"
                 val frames=bytes.size/f.frameBytes
                 raw.clear(); raw.put(bytes)
                 val out=if(f.floating) raw else pcm.also { CaptureFormats.toFloat32(raw,it,frames) }
@@ -123,13 +130,18 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
                         }
                     }
                 }
-                if(!monitoring) {
+                val firstBlock=!monitoring
+                if(firstBlock) {
+                    phase="start_playback"
+                    MusicDiagnostics.checkpoint("first_pcm_before_play",queue.size)
                     NativeEngine.getInstance().wavPlay()
+                    MusicDiagnostics.checkpoint("first_pcm_after_play",queue.size)
                     monitoring=true
                     MusicDiagnostics.capture("processing exclusive ${f.label}")
                     message("Processing exclusive · ${f.label}")
                 }
                 out.position(0)
+                phase="offer_pcm"
                 val deadline=SystemClock.elapsedRealtime()+250L
                 WavPlayer.offer(started,out,frames) {
                     if(!active.get() || !routeAvailable) false
@@ -138,6 +150,7 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
                         true
                     }
                 }
+                if(firstBlock) MusicDiagnostics.checkpoint("first_offer_complete",queue.size)
                 framesSeen+=frames
                 val now=SystemClock.elapsedRealtime()
                 if(now-lastReport>=2000L) {
@@ -146,7 +159,17 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
                 }
             }
         } catch(e: Exception) {
-            if(active.get()) fail("Exclusive render stopped at ${f.label}: ${e.javaClass.simpleName}; choose verified PCM16 compatibility if needed")
+            if(active.get()) {
+                val code=when(e.message) {
+                    "Exclusive render backpressure" -> "offer_timeout_250ms"
+                    "Music render worker stopped" -> "native_offer_rejected"
+                    "Exclusive route did not deliver PCM" -> "pcm_startup_timeout"
+                    "Selected output unavailable" -> "output_not_found"
+                    else -> "exception"
+                }
+                // Only fixed stage/code and exception type, never arbitrary messages.
+                fail("Exclusive render stopped at ${f.label}: $phase/$code/${e.javaClass.simpleName}")
+            }
         } finally {
             monitoring=false
             if(token!=0L) WavPlayer.releaseLive(token)
@@ -155,6 +178,8 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
     private fun fail(reason: String) {
         if(active.compareAndSet(true,false)) {
             MusicDiagnostics.event("capture_failure",reason)
+            // Take the snapshot before the worker finally block unloads the queues.
+            MusicDiagnostics.checkpoint("before_failure_cleanup",queue.size,reason.take(200))
             main.post { terminated(reason) }
         }
     }

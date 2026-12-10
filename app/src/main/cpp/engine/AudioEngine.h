@@ -169,7 +169,8 @@ public:
     uint32_t sourceBuffered() const { return inputQueue_.available(); }
     uint64_t starvations() const { return telemetry_.starved.load(); }
     void setMusicGains(float inputDb, float outputDb);
-    std::array<int64_t,46> diagnostics() const;
+    static constexpr size_t kDiagnosticFields = 65;
+    std::array<int64_t,kDiagnosticFields> diagnostics() const;
     void resetDiagnostics();
     void noteCaptureOverrun() { telemetry_.overrun.fetch_add(1, std::memory_order_relaxed); }
 
@@ -205,6 +206,12 @@ private:
     std::atomic<float> inputGain_{1}, outputGain_{1};
     SmoothGain inRamp_, outRamp_;
     MusicTelemetry telemetry_;
+    // Lifetime output diagnostics survive resetDiagnostics and unloading a source.
+    std::atomic<int> lastOpenResult_{-9999}, lastStartResult_{-9999};
+    std::atomic<int> reusedOutput_{-1}, stateAtReuse_{-1}, stateBeforeClose_{-1};
+    std::atomic<int> lastErrorBefore_{-9999}, lastErrorAfter_{-9999}, offerReject_{0};
+    std::atomic<uint64_t> streamGeneration_{0}, streamErrors_{0}, lifetimeCallbacks_{0}, callbacksAtOpen_{0};
+    std::atomic<int64_t> lastCallbackMs_{-1};
     std::atomic<int> xRunBaseline_{0};
     std::chrono::steady_clock::time_point lastCallback_{};
     int32_t lastCallbackFrames_=0;
