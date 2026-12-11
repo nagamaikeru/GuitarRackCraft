@@ -1,3 +1,4 @@
+#include <algorithm>
 /*
  * Copyright (C) 2026 Kamil Lulko <kamil.lulko@gmail.com>
  *
@@ -260,6 +261,36 @@ void PluginChain::process(const float* const* inputs, float* const* outputs, uin
     }
 }
 
+
+bool PluginChain::configureMusic(float rate, uint32_t n) {
+    std::unique_lock lock(chainMutex_);
+    ensureBuffers(n, 4);
+    sampleRate_ = rate;
+    bufferSize_ = n;
+    for (auto& p : plugins_) if (!p->configureMusic(rate, n)) return false;
+    return true;
+}
+
+bool PluginChain::processMusic(const float* const* in, float* const* out, uint32_t n) {
+    std::shared_lock lock(chainMutex_);
+    const float* current[2] = {in[0], in[1]};
+    if (plugins_.empty()) {
+        std::copy_n(in[0], n, out[0]);
+        std::copy_n(in[1], n, out[1]);
+    }
+    for (size_t i = 0; i < plugins_.size(); ++i) {
+        const auto slot = 2 * (i & 1);
+        float* next[2] = {out[0], out[1]};
+        if (i+1 < plugins_.size()) {
+            next[0] = intermediateBuffers_[slot].data();
+            next[1] = intermediateBuffers_[slot+1].data();
+        }
+        if (!plugins_[i]->processMusic(current, next, n)) return false;
+        current[0] = next[0]; current[1] = next[1];
+    }
+    return true;
+}
+
 void PluginChain::setSampleRate(float sampleRate, uint32_t bufferSize) {
     std::unique_lock lock(chainMutex_);
     sampleRate_ = sampleRate;
@@ -281,6 +312,14 @@ void PluginChain::deactivate() {
         plugin->deactivate();
     }
     LOGI("deactivate() done tid=%ld", getTid());
+}
+
+bool PluginChain::tryGetUnderruns(int32_t& result) const {
+    std::shared_lock lock(chainMutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    result = 0;
+    for (const auto& plugin : plugins_) result += plugin->getUnderrunCount();
+    return true;
 }
 
 size_t PluginChain::getSize() const {

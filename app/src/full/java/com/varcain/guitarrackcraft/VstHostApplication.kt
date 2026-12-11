@@ -7,11 +7,13 @@ package com.varcain.guitarrackcraft
 
 import android.app.Application
 import android.util.Log
+import com.varcain.guitarrackcraft.engine.LegacyMigrationGate
 import com.varcain.guitarrackcraft.engine.NativeEngine
 import com.varcain.guitarrackcraft.engine.RendererPreferenceManager
 import com.varcain.guitarrackcraft.engine.WineEnvFile
 import com.varcain.guitarrackcraft.ui.vst.VstHostSetup
 import com.varcain.guitarrackcraft.ui.vst.VstRegistry
+import com.varcain.guitarrackcraft.update.MusicUpdates
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,8 +47,14 @@ class VstHostApplication : Application() {
             Log.i(TAG, "VstHostApplication.onCreate skipping setup in non-main process: $procName")
             return
         }
+        if (LegacyMigrationGate.needsDecision(this)) LegacyMigrationGate.onReady = ::stageWine
+        else stageWine()
+    }
+
+    private fun stageWine() {
         Log.i(TAG, "VstHostApplication.onCreate — staging wine on background thread")
         scope.launch {
+            runCatching { MusicUpdates.cleanup(this@VstHostApplication) }
             val t0 = System.currentTimeMillis()
             val ok = VstHostSetup.ensureWineRoot(this@VstHostApplication)
             Log.i(TAG, "ensureWineRoot ok=$ok in ${System.currentTimeMillis() - t0} ms")

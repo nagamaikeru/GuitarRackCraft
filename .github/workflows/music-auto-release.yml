@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Explicit release request on the trusted music-integration branch only.
+# CI and signed distribution run on the same immutable push SHA.
+name: Music Auto Release
+
+on:
+  push:
+    branches: [music-integration]
+    paths: ['release/music.json']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: music-auto-release
+  cancel-in-progress: false
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version_name: ${{ steps.validate.outputs.version_name }}
+      version_code: ${{ steps.validate.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate explicit release request and predecessor
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          request = json.loads(Path("release/music.json").read_text(encoding="utf-8"))
+          assert set(request) == {"version_name", "version_code"}, "Invalid release request keys"
+          name, code = request["version_name"], request["version_code"]
+          assert isinstance(name, str) and re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", name), "Use a stable X.Y.Z version"
+          assert type(code) is int and 100 < code <= 2100000000, "Invalid version code"
+          tags = json.loads(subprocess.check_output(
+              ["gh", "release", "list", "--limit", "100", "--json", "tagName,isDraft"], text=True))
+          tag = "music-v" + name
+          assert not any(r["tagName"] == tag for r in tags), "Requested version already published or staged"
+          previous = next((r["tagName"] for r in tags if r["tagName"].startswith("music-v") and not r["isDraft"]), None)
+          assert previous, "No signed predecessor available"
+          old = json.loads(subprocess.check_output(
+              ["gh", "release", "download", previous, "--pattern", "music-update.json", "--output", "-"], text=True))
+          assert old["package"] == "com.varcain.guitarrackcraft.musicstereo", "Predecessor package mismatch"
+          assert old["versionCode"] + 1 == code, "Version code must be exactly one greater than the latest release"
+          assert tuple(map(int, name.split("."))) > tuple(map(int, old["versionName"].split("."))), "Version name must increase"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("version_name=" + name, file=out)
+              print("version_code=" + str(code), file=out)
+          print(f"Validated {previous} -> {tag} (code {code})")
+          PY
+
+  ci:
+    needs: request
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: [request, ci]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-deploy.yml
+    with:
+      version_name: ${{ needs.request.outputs.version_name }}
+      version_code: ${{ needs.request.outputs.version_code }}
+      create_github_release: true
+      upload_to_play_store: false
+    secrets: inherit
