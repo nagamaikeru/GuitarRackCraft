@@ -1,0 +1,29 @@
+name: Build failure fast triage
+on:
+  workflow_run:
+    workflows: [CI, Music Auto Release, SPARTA compatibility VST3]
+    types: [completed]
+    branches: [music-integration, sparta-compat-test]
+permissions:
+  contents: read
+  actions: write
+  statuses: write
+concurrency:
+  group: fast-triage-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+jobs:
+  triage:
+    if: github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test triage policy
+        run: python3 .github/scripts/build_triage.py --self-test
+      - name: Classify completed build and retry transient infrastructure failure once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/build_triage.py
