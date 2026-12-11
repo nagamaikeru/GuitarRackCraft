@@ -58,6 +58,8 @@ project(blas_probe C)
 add_library(blas_probe SHARED probe.c)
 target_include_directories(blas_probe PRIVATE "${BLAS_HEADERS}")
 target_link_libraries(blas_probe PRIVATE "${BLAS_LIB}")
+# MSVC needs LAPACKE configuration for its native complex types.
+target_compile_definitions(blas_probe PRIVATE HAVE_LAPACK_CONFIG_H)
 add_executable(blas_check check.c)
 target_link_libraries(blas_check PRIVATE blas_probe)
 '@ | Set-Content "$probe/CMakeLists.txt" -Encoding utf8
