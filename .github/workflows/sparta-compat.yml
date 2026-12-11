@@ -1,0 +1,35 @@
+name: SPARTA compatibility VST3
+on:
+  push:
+    branches: [sparta-compat-test]
+    paths:
+      - '.github/workflows/sparta-compat.yml'
+      - 'tools/sparta-compat/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-vst3:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build pinned SPARTA and OpenBLAS
+        shell: pwsh
+        run: ./tools/sparta-compat/build.ps1 -Root "$env:RUNNER_TEMP/sparta-compat"
+      - name: Upload compatibility VST3
+        uses: actions/upload-artifact@v4
+        with:
+          name: SPARTA-Binauraliser-1.8.2-compat-x64
+          path: ${{ runner.temp }}/sparta-compat/output/**
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload corresponding source and build recipe
+        uses: actions/upload-artifact@v4
+        with:
+          name: SPARTA-compat-corresponding-source
+          path: ${{ runner.temp }}/sparta-compat/source.tar.gz
+          if-no-files-found: error
+          retention-days: 30

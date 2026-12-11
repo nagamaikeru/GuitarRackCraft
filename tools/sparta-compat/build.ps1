@@ -1,0 +1,87 @@
+param([Parameter(Mandatory=$true)][string]$Root)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$Root = [IO.Path]::GetFullPath($Root)
+$sp = Join-Path $Root 'sparta'
+$ob = Join-Path $Root 'openblas'
+$prefix = Join-Path $Root 'blas-install'
+$out = Join-Path $Root 'output'
+New-Item -ItemType Directory -Force $Root,$out | Out-Null
+
+# Pin upstream and verify exact source and submodule commits.
+git clone --depth 1 --branch v1.8.2 https://github.com/leomccormack/SPARTA.git $sp
+if ((git -C $sp rev-parse HEAD) -ne '5c728f72e434d3e2ac78c517aeb17f767060b271') { throw 'Unexpected SPARTA commit' }
+git -C $sp -c 'url.https://github.com/.insteadOf=git@github.com:' submodule update --init --recursive --depth 1
+$saf = Join-Path $sp 'SDKs/Spatial_Audio_Framework'
+if ((git -C $saf rev-parse HEAD) -ne '18fd5aba46e20787b51f28f7197a68506c965c07') { throw 'Unexpected SAF commit' }
+if ((git -C (Join-Path $sp 'SDKs/JUCE') rev-parse HEAD) -ne '29396c22c93392d6738e021b83196283d6e4d850') { throw 'Unexpected JUCE commit' }
+git clone --depth 1 --branch v0.3.30 https://github.com/OpenMathLib/OpenBLAS.git $ob
+if ((git -C $ob rev-parse HEAD) -ne '993fad6aebbce34a97d3f8c34d6d79d35b64cc48') { throw 'Unexpected OpenBLAS commit' }
+
+# Static, baseline x86-64 OpenBLAS, C LAPACK/LAPACKE, no Fortran runtime.
+$blasargs = @(
+  '-S', $ob, '-B', "$Root/blas-build", '-G', 'Visual Studio 17 2022', '-A', 'x64',
+  "-DCMAKE_INSTALL_PREFIX=$prefix", '-DBUILD_SHARED_LIBS=OFF', '-DBUILD_STATIC_LIBS=ON',
+  '-DTARGET=CORE2', '-DDYNAMIC_ARCH=OFF', '-DUSE_THREAD=OFF', '-DUSE_LOCKING=ON',
+  '-DUSE_OPENMP=OFF', '-DNOFORTRAN=ON', '-DC_LAPACK=ON',
+  '-DBUILD_WITHOUT_LAPACK=OFF', '-DBUILD_WITHOUT_LAPACKE=OFF',
+  '-DNO_AVX=ON', '-DNO_AVX2=ON', '-DNO_AVX512=ON', '-DBUILD_TESTING=OFF'
+)
+cmake @blasargs
+cmake --build "$Root/blas-build" --config Release --parallel 4
+cmake --install "$Root/blas-build" --config Release
+$lib = Get-ChildItem "$prefix/lib" -File | Where-Object { $_.Name -match '^(lib)?openblas.*\.lib$' } | Select-Object -First 1
+if (!$lib) { throw 'OpenBLAS static library not found' }
+foreach ($header in 'cblas.h','lapacke.h') {
+  if (!(Test-Path "$prefix/include/$header")) { throw "Missing $header" }
+}
+
+# Retain original class ID, SOFA reader, OSC and DSP.
+$pluginCmake = Join-Path $sp 'audio_plugins/_SPARTA_binauraliser_/CMakeLists.txt'
+$cm = Get-Content $pluginCmake -Raw
+$cm = $cm -replace 'COPY_PLUGIN_AFTER_BUILD\s+TRUE','COPY_PLUGIN_AFTER_BUILD     FALSE'
+Set-Content -Path $pluginCmake -Value $cm -Encoding utf8
+$src = Join-Path $saf 'examples/src/binauraliser/binauraliser_internal.c'
+$c = Get-Content $src -Raw
+function Replace-Once([string]$s,[string]$old,[string]$new) {
+  if ([regex]::Matches($s,[regex]::Escape($old)).Count -ne 1) { throw "Source mismatch: $old" }
+  return $s.Replace($old,$new)
+}
+$c = Replace-Once $c '/* compress VBAP table (i.e. remove the zero elements) */' @'
+/* compress VBAP table (i.e. remove the zero elements) */
+    strcpy(pData->progressBarText,"Compressing interpolation table");
+    pData->progressBar0_1 = 0.70f;
+'@
+$c = Replace-Once $c '/* convert hrirs to filterbank coefficients */' @'
+/* convert hrirs to filterbank coefficients */
+    strcpy(pData->progressBarText,"Converting HRIRs to filterbank");
+'@
+$old = [regex]::Escape('pData->progressBar0_1 = 0.6f;') + '\s+(?=pData->hrtf_fb = realloc1d)'
+if ([regex]::Matches($c,$old).Count -ne 1) { throw 'Filterbank progress marker missing' }
+$c = [regex]::Replace($c,$old,("pData->progressBar0_1 = 0.80f;" + [Environment]::NewLine + '    '))
+Set-Content -Path $src -Value $c -Encoding utf8
+
+$cmargs = @(
+  '-S', $sp, '-B', "$Root/sparta-build", '-G', 'Visual Studio 17 2022', '-A', 'x64',
+  '-DBUILD_PLUGIN_FORMAT_VST2=OFF', '-DBUILD_PLUGIN_FORMAT_VST3=ON',
+  '-DSAF_PERFORMANCE_LIB=SAF_USE_OPEN_BLAS_AND_LAPACKE',
+  "-DOPENBLAS_LIBRARY=$($lib.FullName)", "-DLAPACKE_LIBRARY=$($lib.FullName)",
+  "-DOPENBLAS_HEADER_PATH=$prefix/include", "-DLAPACKE_HEADER_PATH=$prefix/include",
+  '-DSAF_ENABLE_SOFA_READER_MODULE=ON', '-DSAF_ENABLE_NETCDF=OFF',
+  '-DSAF_USE_INTEL_IPP=OFF', '-DSAF_USE_FFTW=OFF', '-DSAF_ENABLE_SIMD=OFF',
+  '-DSAF_USE_FAST_MATH_FLAG=OFF', '-DSAF_BUILD_TESTS=OFF', '-DBUILD_SHARED_LIBS=OFF'
+)
+cmake @cmargs
+cmake --build "$Root/sparta-build" --config Release --target sparta_binauraliser_VST3 --parallel 4
+$bundle = Get-ChildItem "$Root/sparta-build" -Directory -Recurse -Filter 'sparta_binauraliser.vst3' | Select-Object -First 1
+if (!$bundle) { throw 'VST3 bundle not found' }
+$pe = Get-ChildItem $bundle.FullName -File -Recurse -Filter '*.vst3' | Select-Object -First 1
+if (!$pe) { throw 'VST3 binary missing' }
+$bytes = [IO.File]::ReadAllBytes($pe.FullName)
+$offset = [BitConverter]::ToInt32($bytes,60)
+if ($bytes[0] -ne 77 -or $bytes[1] -ne 90 -or [BitConverter]::ToUInt32($bytes,$offset) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$offset+4) -ne 0x8664) { throw 'Not a Windows x64 PE' }
+Copy-Item $bundle.FullName $out -Recurse
+Copy-Item "$PSScriptRoot/README.md" $out
+Get-FileHash $pe.FullName -Algorithm SHA256 | Select-Object Algorithm,Hash | ConvertTo-Json | Set-Content "$out/binary-sha256.json"
+Copy-Item "$PSScriptRoot/build.ps1","$PSScriptRoot/README.md" $Root
+tar -czf "$Root/source.tar.gz" --exclude=.git -C $Root sparta openblas build.ps1 README.md
