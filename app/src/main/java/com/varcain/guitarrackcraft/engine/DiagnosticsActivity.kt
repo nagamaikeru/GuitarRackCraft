@@ -97,7 +97,7 @@ class DiagnosticsActivity : Activity() {
     private fun share()=background {
         val dir=File(cacheDir,"diagnostics").apply { mkdirs() }
         val file=File(dir,"GRC-diagnostics.json")
-        file.writeText(MusicDiagnostics.export())
+        file.writeText(MusicDiagnostics.export(cacheDir))
         val uri=FileProvider.getUriForFile(this,"${applicationContext.packageName}.fileprovider",file)
         runOnUiThread {
             if(!isDestroyed) startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
@@ -112,7 +112,7 @@ class DiagnosticsActivity : Activity() {
         if(request!=99 || result!=RESULT_OK) return
         val uri=data?.data ?: return
         background {
-            requireNotNull(contentResolver.openOutputStream(uri,"wt")).bufferedWriter().use { it.write(MusicDiagnostics.export()) }
+            requireNotNull(contentResolver.openOutputStream(uri,"wt")).bufferedWriter().use { it.write(MusicDiagnostics.export(cacheDir)) }
             runOnUiThread { if(!isDestroyed) status.text="Diagnostic log saved" }
         }
     }

@@ -165,12 +165,17 @@ internal object MusicDiagnostics {
         if(EngineInitHelper.initialized) NativeEngine.getInstance().nativeResetMusicDiagnostics()
         event("statistics","reset")
     }
-    fun export(): String {
+    fun export(cacheDir: java.io.File?=null): String {
         val exported=synchronized(lock) {
-            JSONObject().put("version",4).put("appVersion",BuildConfig.VERSION_NAME)
+            JSONObject().put("version",5).put("appVersion",BuildConfig.VERSION_NAME)
                 .put("appVersionCode",BuildConfig.VERSION_CODE).put("startedUnixMs",wallStart)
                 .put("expiredRecords",dropped).put("events",JSONArray(history.toList()))
                 .put("expiredCriticalRecords",criticalDropped).put("criticalEvents",JSONArray(criticalHistory.toList()))
+        }
+        if(cacheDir!=null) {
+            val hosts=runCatching { HostDiagnosticSummary.collect(cacheDir,exported.optLong("startedUnixMs")) }
+                .getOrElse { JSONObject().put("readError",it.javaClass.simpleName) }
+            exported.put("wineHostDiagnostics",hosts)
         }
         return exported.put("current",now()).toString(2)
     }
