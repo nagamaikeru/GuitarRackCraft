@@ -32,9 +32,12 @@ cmake --build "$Root/blas-build" --config Release --parallel 4
 cmake --install "$Root/blas-build" --config Release
 $lib = Get-ChildItem "$prefix/lib" -File | Where-Object { $_.Name -match '^(lib)?openblas.*\.lib$' } | Select-Object -First 1
 if (!$lib) { throw 'OpenBLAS static library not found' }
-foreach ($header in 'cblas.h','lapacke.h') {
-  if (!(Test-Path "$prefix/include/$header")) { throw "Missing $header" }
-}
+# OpenBLAS v0.3.30 installs headers under include/openblas on MSVC.
+$blasHeaders = @("$prefix/include/openblas", "$prefix/include") | Where-Object {
+  (Test-Path "$_/cblas.h") -and (Test-Path "$_/lapacke.h")
+} | Select-Object -First 1
+if (!$blasHeaders) { throw 'OpenBLAS CBLAS/LAPACKE headers not found' }
+Write-Host "Using OpenBLAS headers: $blasHeaders"
 
 # Retain original class ID, SOFA reader, OSC and DSP.
 $pluginCmake = Join-Path $sp 'audio_plugins/_SPARTA_binauraliser_/CMakeLists.txt'
@@ -66,7 +69,7 @@ $cmargs = @(
   '-DBUILD_PLUGIN_FORMAT_VST2=OFF', '-DBUILD_PLUGIN_FORMAT_VST3=ON',
   '-DSAF_PERFORMANCE_LIB=SAF_USE_OPEN_BLAS_AND_LAPACKE',
   "-DOPENBLAS_LIBRARY=$($lib.FullName)", "-DLAPACKE_LIBRARY=$($lib.FullName)",
-  "-DOPENBLAS_HEADER_PATH=$prefix/include", "-DLAPACKE_HEADER_PATH=$prefix/include",
+  "-DOPENBLAS_HEADER_PATH=$blasHeaders", "-DLAPACKE_HEADER_PATH=$blasHeaders",
   '-DSAF_ENABLE_SOFA_READER_MODULE=ON', '-DSAF_ENABLE_NETCDF=OFF',
   '-DSAF_USE_INTEL_IPP=OFF', '-DSAF_USE_FFTW=OFF', '-DSAF_ENABLE_SIMD=OFF',
   '-DSAF_USE_FAST_MATH_FLAG=OFF', '-DSAF_BUILD_TESTS=OFF', '-DBUILD_SHARED_LIBS=OFF'
