@@ -18,6 +18,14 @@ if ((git -C (Join-Path $sp 'SDKs/JUCE') rev-parse HEAD) -ne '29396c22c93392d6738
 git clone --depth 1 --branch v0.3.30 https://github.com/OpenMathLib/OpenBLAS.git $ob
 if ((git -C $ob rev-parse HEAD) -ne '993fad6aebbce34a97d3f8c34d6d79d35b64cc48') { throw 'Unexpected OpenBLAS commit' }
 
+# Static OpenBLAS is embedded in a JUCE DLL. The upstream MSVC entry point
+# collides with JUCE's DllMain. Rename only the OpenBLAS routine and its TLS
+# callback references, preserving its attach/detach and cleanup behavior.
+$memory = Join-Path $ob 'driver/others/memory.c'
+$mem = Get-Content $memory -Raw
+if ([regex]::Matches($mem,'\bBOOL APIENTRY DllMain\(').Count -ne 2) { throw 'Unexpected OpenBLAS entry point definitions' }
+$mem = [regex]::Replace($mem,'\bDllMain\b','openblas_embedded_dll_main')
+Set-Content -Path $memory -Value $mem -Encoding utf8
 # Static, baseline x86-64 OpenBLAS, C LAPACK/LAPACKE, no Fortran runtime.
 $blasargs = @(
   '-S', $ob, '-B', "$Root/blas-build", '-G', 'Visual Studio 17 2022', '-A', 'x64',
@@ -38,6 +46,44 @@ $blasHeaders = @("$prefix/include/openblas", "$prefix/include") | Where-Object {
 } | Select-Object -First 1
 if (!$blasHeaders) { throw 'OpenBLAS CBLAS/LAPACKE headers not found' }
 Write-Host "Using OpenBLAS headers: $blasHeaders"
+
+# Fail early on duplicate DLL entry points / missing BLAS or LAPACKE symbols,
+# before the expensive SAF/JUCE/plugin build. A real DLL and executable check
+# also exercise the linked library on the Windows runner (not Wine/FEX).
+$probe = Join-Path $Root 'blas-probe'
+New-Item -ItemType Directory -Force $probe | Out-Null
+@'
+cmake_minimum_required(VERSION 3.15)
+project(blas_probe C)
+add_library(blas_probe SHARED probe.c)
+target_include_directories(blas_probe PRIVATE "${BLAS_HEADERS}")
+target_link_libraries(blas_probe PRIVATE "${BLAS_LIB}")
+add_executable(blas_check check.c)
+target_link_libraries(blas_check PRIVATE blas_probe)
+'@ | Set-Content "$probe/CMakeLists.txt" -Encoding utf8
+@'
+#include <windows.h>
+#include <cblas.h>
+#include <lapacke.h>
+#include <math.h>
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) { return TRUE; }
+__declspec(dllexport) int check_blas(void) {
+    float a = 2.0f, b = 3.0f, c = 0.0f;
+    cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,1,1,1,1.0f,&a,1,&b,1,0.0f,&c,1);
+    float matrix = 2.0f, rhs = 8.0f;
+    lapack_int pivot = 0;
+    int result = LAPACKE_sgesv(LAPACK_ROW_MAJOR,1,1,&matrix,1,&pivot,&rhs,1);
+    return (fabsf(c-6.0f)<1e-5f && result==0 && fabsf(rhs-4.0f)<1e-5f) ? 0 : 1;
+}
+'@ | Set-Content "$probe/probe.c" -Encoding utf8
+@'
+__declspec(dllimport) int check_blas(void);
+int main(void) { return check_blas(); }
+'@ | Set-Content "$probe/check.c" -Encoding utf8
+cmake -S $probe -B "$Root/blas-probe-build" -G 'Visual Studio 17 2022' -A x64 "-DBLAS_HEADERS=$blasHeaders" "-DBLAS_LIB=$($lib.FullName)"
+cmake --build "$Root/blas-probe-build" --config Release --parallel 4
+& "$Root/blas-probe-build/Release/blas_check.exe"
+Write-Host 'BLAS DLL link and numerical smoke test passed'
 
 # Retain original class ID, SOFA reader, OSC and DSP.
 $pluginCmake = Join-Path $sp 'audio_plugins/_SPARTA_binauraliser_/CMakeLists.txt'
