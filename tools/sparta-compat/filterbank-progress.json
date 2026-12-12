@@ -36,7 +36,7 @@
       },
       {
         "old": "        afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB);",
-        "replacement": "        if(nd==0){\n            afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB, progress, context, 0.89f);\n            if(progress) progress(context,0.92f);\n        }\n        else {\n            if(progress) progress(context,0.93f+0.03f*(float)nd/(float)N_dirs);\n            afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB, NULL, NULL, 0.0f);\n        }"
+        "replacement": "        if(nd==0){\n            afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB, progress, context, 0.89f);\n            if(progress) progress(context,0.92f);\n        }\n        else {\n            if(progress) progress(context,0.951f+0.013f*(float)nd/(float)N_dirs);\n            afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB, NULL, NULL, 0.0f);\n        }"
       },
       {
         "old": "    free(centerImpulseFB);\n    free(ir);\n    free(irFB);\n}",
@@ -44,7 +44,7 @@
       },
       {
         "old": "void afSTFT_FIRtoFilterbankCoeffs_progress\n(",
-        "replacement": "/* Squared complex magnitude without a complex abs or pow runtime call.\n * Double intermediates avoid premature float underflow/overflow.\n * The float result is mathematically equivalent to |z|^2, not bit-identical. */\nstatic float compat_abs_squared(float_complex z)\n{\n#if !defined(__cplusplus) && !(__STDC_VERSION__ >= 199901L) && _MSC_VER >= 1900\n    const double re = z._Val[0], im = z._Val[1];\n#else\n    const double re = crealf(z), im = cimagf(z);\n#endif\n    return (float)(re*re + im*im);\n}\n\nvoid afSTFT_FIRtoFilterbankCoeffs_progress\n("
+        "replacement": "/* Squared complex magnitude without a complex abs or pow runtime call.\n * Double intermediates avoid premature float underflow/overflow.\n * The float result is mathematically equivalent to |z|^2, not bit-identical. */\n/* Keep component extraction local to the SAF complex representation. */\nstatic float compat_real(float_complex z)\n{\n#if !defined(__cplusplus) && !(__STDC_VERSION__ >= 199901L) && _MSC_VER >= 1900\n    return z._Val[0];\n#else\n    return crealf(z);\n#endif\n}\nstatic float compat_imag(float_complex z)\n{\n#if !defined(__cplusplus) && !(__STDC_VERSION__ >= 199901L) && _MSC_VER >= 1900\n    return z._Val[1];\n#else\n    return cimagf(z);\n#endif\n}\n\nstatic float compat_abs_squared(float_complex z)\n{\n#if !defined(__cplusplus) && !(__STDC_VERSION__ >= 199901L) && _MSC_VER >= 1900\n    const double re = z._Val[0], im = z._Val[1];\n#else\n    const double re = crealf(z), im = cimagf(z);\n#endif\n    return (float)(re*re + im*im);\n}\n\nvoid afSTFT_FIRtoFilterbankCoeffs_progress\n("
       },
       {
         "old": "    centerImpulseFB_energy = calloc1d(nBands, sizeof(float));\n    for(i=0; i<nBands; i++)\n        for(t=0; t<nTimeSlots; t++)\n            centerImpulseFB_energy[i] += powf(cabsf(centerImpulseFB[i*nTimeSlots + t]), 2.0f);",
@@ -57,6 +57,18 @@
       {
         "old": "powf(cabsf(irFB[i*nTimeSlots*nCH + t*nCH + nm]), 2.0f)",
         "replacement": "compat_abs_squared(irFB[i*nTimeSlots*nCH + t*nCH + nm])"
+      },
+      {
+        "old": "    float_complex cross;",
+        "replacement": "    float cross_re, cross_im;"
+      },
+      {
+        "old": "                cross = cmplxf(0.0f,0.0f);\n                for(t=0; t<nTimeSlots; t++)\n                    cross = ccaddf(cross, ccmulf(irFB[i*nTimeSlots*nCH + t*nCH + nm], conjf(centerImpulseFB[i*nTimeSlots + t])));\n                phase = atan2f(cimagf(cross), crealf(cross));\n                hFB[i*nCH*N_dirs + nm*N_dirs + nd] = crmulf( cexpf(cmplxf(0.0f, phase)), irFB_gain);",
+        "replacement": "                if(progress && nd==0 && nm==0 && i==0) progress(context,0.93f);\n                /* x * conj(y), expressed with real scalar arithmetic to avoid\n                   the Windows complex multiply/conjugate runtime. */\n                cross_re = 0.0f;\n                cross_im = 0.0f;\n                for(t=0; t<nTimeSlots; t++){\n                    const float_complex x = irFB[i*nTimeSlots*nCH + t*nCH + nm];\n                    const float_complex y = centerImpulseFB[i*nTimeSlots + t];\n                    const float xr = compat_real(x), xi = compat_imag(x);\n                    const float yr = compat_real(y), yi = compat_imag(y);\n                    cross_re += xr*yr + xi*yi;\n                    cross_im += xi*yr - xr*yi;\n                }\n                if(progress && nd==0 && nm==0 && i==0) progress(context,0.94f);\n                phase = atan2f(cross_im, cross_re);\n                /* exp(i*phase) = cos(phase) + i*sin(phase). Keep the original gain. */\n                hFB[i*nCH*N_dirs + nm*N_dirs + nd] =\n                    cmplxf(irFB_gain*cosf(phase), irFB_gain*sinf(phase));\n                if(progress && nd==0 && nm==0 && i==0) progress(context,0.945f);"
+      },
+      {
+        "old": "    free(maxIdx);\n    free(centerImpulse);",
+        "replacement": "    if(progress) progress(context,0.9645f);\n    free(maxIdx);\n    free(centerImpulse);"
       }
     ]
   },
