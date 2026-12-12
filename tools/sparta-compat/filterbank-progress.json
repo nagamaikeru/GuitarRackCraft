@@ -1,0 +1,73 @@
+[
+  {
+    "path": "framework/resources/afSTFT/afSTFTlib.c",
+    "edits": [
+      {
+        "old": "    float_complex* outTF /* out_nBands x nTimeslots x nCH */\n)",
+        "replacement": "    float_complex* outTF /* out_nBands x nTimeslots x nCH */,\n    void (*progress)(void*,float), void* context, float stage\n)"
+      },
+      {
+        "old": "    /* allocate memory */\n    afSTFT_create(&(hSTFT), nCH, 1, hopSize, LDmode, hybridmode, AFSTFT_TIME_CH_BANDS);",
+        "replacement": "    /* allocate memory */\n    if(progress) progress(context,stage);\n    afSTFT_create(&(hSTFT), nCH, 1, hopSize, LDmode, hybridmode, AFSTFT_TIME_CH_BANDS);"
+      },
+      {
+        "old": "    /* perform TF transform */\n    for(ch=0; ch<nCH; ch++)",
+        "replacement": "    /* perform TF transform */\n    if(progress) progress(context,stage+0.005f);\n    for(ch=0; ch<nCH; ch++)"
+      },
+      {
+        "old": "    afSTFT_forward(hSTFT, tempFrameTD, nTimeSlots*hopSize, FrameTF);",
+        "replacement": "    if(progress) progress(context,stage+0.01f);\n    afSTFT_forward(hSTFT, tempFrameTD, nTimeSlots*hopSize, FrameTF);"
+      },
+      {
+        "old": "    /* clean-up */\n    afSTFT_destroy(&hSTFT);\n    free(FrameTF);",
+        "replacement": "    /* clean-up */\n    if(progress) progress(context,stage+0.02f);\n    afSTFT_destroy(&hSTFT);\n    free(FrameTF);"
+      },
+      {
+        "old": "void afSTFT_FIRtoFilterbankCoeffs\n(",
+        "replacement": "void afSTFT_FIRtoFilterbankCoeffs_progress\n("
+      },
+      {
+        "old": "    float_complex* hFB /* nBands x nCH x N_dirs */\n)",
+        "replacement": "    float_complex* hFB /* nBands x nCH x N_dirs */,\n    void (*progress)(void*,float), void* context\n)"
+      },
+      {
+        "old": "afAnalyse(centerImpulse, SAF_MAX(ir_len,hopSize)+ir_pad, 1, hopSize, LDmode, hybridmode, centerImpulseFB);",
+        "replacement": "afAnalyse(centerImpulse, SAF_MAX(ir_len,hopSize)+ir_pad, 1, hopSize, LDmode, hybridmode, centerImpulseFB, progress, context, 0.81f);\n    if(progress) progress(context,0.84f);"
+      },
+      {
+        "old": "        afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB);",
+        "replacement": "        if(nd==0){\n            afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB, progress, context, 0.85f);\n            if(progress) progress(context,0.88f);\n        }\n        else {\n            if(progress) progress(context,0.881f+0.017f*(float)nd/(float)N_dirs);\n            afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB, NULL, NULL, 0.0f);\n        }"
+      },
+      {
+        "old": "    free(centerImpulseFB);\n    free(ir);\n    free(irFB);\n}",
+        "replacement": "    free(centerImpulseFB);\n    free(ir);\n    free(irFB);\n    if(progress) progress(context,0.899f);\n}\n\nvoid afSTFT_FIRtoFilterbankCoeffs(float* hIR, int N_dirs, int nCH, int ir_len,\n                                 int hopSize, int LDmode, int hybridmode, float_complex* hFB)\n{\n    afSTFT_FIRtoFilterbankCoeffs_progress(hIR,N_dirs,nCH,ir_len,hopSize,LDmode,hybridmode,hFB,NULL,NULL);\n}"
+      }
+    ]
+  },
+  {
+    "path": "framework/resources/afSTFT/afSTFTlib.h",
+    "edits": [
+      {
+        "old": "                                  float_complex* hFB);",
+        "replacement": "                                  float_complex* hFB);\n\n/** Same DSP as afSTFT_FIRtoFilterbankCoeffs; optional synchronous progress callback. */\nvoid afSTFT_FIRtoFilterbankCoeffs_progress(float* hIR, int N_dirs, int nCH, int ir_len,\n                                          int hopSize, int LDmode, int hybridmode, float_complex* hFB,\n                                          void (*progress)(void*,float), void* context);"
+      }
+    ]
+  },
+  {
+    "path": "examples/src/binauraliser/binauraliser_internal.c",
+    "edits": [
+      {
+        "old": "#include \"binauraliser_internal.h\"",
+        "replacement": "#include \"binauraliser_internal.h\"\n#include \"../../../framework/resources/afSTFT/afSTFTlib.h\"\n\nstatic void compat_filterbank_progress(void* context, float value)\n{\n    binauraliser_data* pData=(binauraliser_data*)context;\n    pData->progressBar0_1=value;\n}"
+      },
+      {
+        "old": "    HRIRs2HRTFs_afSTFT(pData->hrirs, pData->N_hrir_dirs, pData->hrir_len, HOP_SIZE, 0, 1, pData->hrtf_fb);",
+        "replacement": "    afSTFT_FIRtoFilterbankCoeffs_progress(pData->hrirs, pData->N_hrir_dirs, NUM_EARS, pData->hrir_len, HOP_SIZE, 0, 1, pData->hrtf_fb, compat_filterbank_progress, pData);"
+      },
+      {
+        "old": "    /* calculate magnitude responses */\n    pData->hrtf_fb_mag",
+        "replacement": "    /* calculate magnitude responses */\n    pData->progressBar0_1 = 0.95f;\n    pData->hrtf_fb_mag"
+      }
+    ]
+  }
+]
