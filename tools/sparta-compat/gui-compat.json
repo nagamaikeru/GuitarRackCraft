@@ -28,6 +28,10 @@
       {
         "old": "    setLookAndFeel(&LAF);",
         "replacement": "    setLookAndFeel(&LAF);\n    te_oscport->setFont(SPARTALookAndFeel::compatFont(14.0f));\n    te_oscport->setColour(juce::TextEditor::textColourId, juce::Colours::white);\n    te_oscport->setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff202c34));\n    te_oscport->applyFontToAllText(SPARTALookAndFeel::compatFont(14.0f), true);"
+      },
+      {
+        "old": "    fileChooser.setFilenameIsEditable(true);",
+        "replacement": "    fileChooser.setFilenameIsEditable(true);\n    fileChooser.setBrowseButtonText(\"...\");\n    fileChooser.setTooltip(\"Choose a SOFA imported through GuitarRackCraft Manage VST.\");"
       }
     ]
   },
@@ -48,6 +52,16 @@
       {
         "old": "    return new HWNDComponentPeer { *this, styleFlags, (HWND) parentHWND, false, 1 };",
         "replacement": "    // Compatibility build: GDI/software renderer for editor and popup peers.\n    return new HWNDComponentPeer { *this, styleFlags, (HWND) parentHWND, false, 0 };"
+      }
+    ]
+  },
+  {
+    "root": "juce",
+    "path": "modules/juce_gui_basics/filebrowser/juce_FilenameComponent.cpp",
+    "edits": [
+      {
+        "old": "void FilenameComponent::showChooser()\n{\n    chooser = std::make_unique<FileChooser>",
+        "replacement": "void FilenameComponent::showChooser()\n{\n    // GRC stores SAF-selected files on this plugin's private Wine C drive.\n    // Use an in-process menu rather than the incompatible Windows native dialog.\n    if (wildcard.containsIgnoreCase(\"*.sofa\") && !isDir && !isSaving)\n    {\n        const File library (\"C:\\\\GRC-HRTF\");\n        auto files = library.findChildFiles(File::findFiles, false, \"*.sofa\");\n        files.sort();\n        PopupMenu menu;\n        menu.setLookAndFeel(&getLookAndFeel());\n        menu.addSectionHeader(\"Imported SOFA files\");\n        if (files.isEmpty())\n            menu.addItem(1, \"No files - import in Manage VST\", false);\n        else\n            for (int i = 0; i < files.size(); ++i)\n                menu.addItem(i + 2, files[i].getFileName(), true, files[i] == getCurrentFile());\n\n        Component::SafePointer<FilenameComponent> safe(this);\n        menu.showMenuAsync(PopupMenu::Options().withTargetComponent(this),\n            [safe, files](int selected)\n            {\n                if (safe != nullptr && selected >= 2 && selected - 2 < files.size())\n                {\n                    // Force a retry even when the same path previously failed.\n                    safe->lastFilename.clear();\n                    safe->setCurrentFile(files[selected - 2], true, sendNotificationSync);\n                }\n            });\n        return;\n    }\n\n    chooser = std::make_unique<FileChooser>"
       }
     ]
   }

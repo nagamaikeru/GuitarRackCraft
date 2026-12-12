@@ -118,7 +118,23 @@
       },
       {
         "old": "    free(hrtf_vbap_gtable);",
-        "replacement": "    pData->progressBar0_1 = 0.995f;\n    free(hrtf_vbap_gtable);"
+        "replacement": "    pData->progressBar0_1 = 0.995f;\n    free(hrtf_vbap_gtable);\n    fprintf(stderr, \"GRC-SOFA: HRTF tables ready; default=%d dirs=%d fs=%d\\n\",\n        pData->useDefaultHRIRsFLAG, pData->N_hrir_dirs, pData->hrir_fs);\n    fflush(stderr);"
+      },
+      {
+        "old": "        error = saf_sofa_open(&sofa, pData->sofa_filepath, SAF_SOFA_READER_OPTION_DEFAULT);\n\n        /* Load defaults instead */",
+        "replacement": "        fprintf(stderr, \"GRC-SOFA: load started\\n\");\n        fflush(stderr);\n        error = saf_sofa_open(&sofa, pData->sofa_filepath, SAF_SOFA_READER_OPTION_DEFAULT);\n        fprintf(stderr, \"GRC-SOFA: reader result=%d\\n\", (int)error);\n        fflush(stderr);\n\n        /* Load defaults instead */"
+      },
+      {
+        "old": "            pData->useDefaultHRIRsFLAG = 1;\n            saf_print_warning(\"Unable to load the specified SOFA file, or it contained something other than 2 channels. Using default HRIR data instead.\");",
+        "replacement": "            fprintf(stderr, \"GRC-SOFA: fallback to default (read error or receiver count)\\n\");\n            fflush(stderr);\n            pData->useDefaultHRIRsFLAG = 1;\n            saf_print_warning(\"Unable to load the specified SOFA file, or it contained something other than 2 channels. Using default HRIR data instead.\");"
+      },
+      {
+        "old": "            pData->N_hrir_dirs = sofa.nSources;",
+        "replacement": "            pData->N_hrir_dirs = sofa.nSources;\n            fprintf(stderr, \"GRC-SOFA: parsed dirs=%d fs=%d samples=%d receivers=%d\\n\",\n                pData->N_hrir_dirs, pData->hrir_fs, pData->hrir_len, sofa.nReceivers);\n            fflush(stderr);"
+      },
+      {
+        "old": "        /* if generating vbap gain tabled failed, re-calculate with default HRIR set */",
+        "replacement": "        /* if generating vbap gain tabled failed, re-calculate with default HRIR set */\n        fprintf(stderr, \"GRC-SOFA: interpolation table failed; falling back to default\\n\");\n        fflush(stderr);"
       }
     ]
   },
