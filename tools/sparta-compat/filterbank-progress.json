@@ -86,7 +86,7 @@
     "edits": [
       {
         "old": "#include \"binauraliser_internal.h\"",
-        "replacement": "#include \"binauraliser_internal.h\"\n#include \"../../../framework/resources/afSTFT/afSTFTlib.h\"\n\nstatic void compat_filterbank_progress(void* context, float value)\n{\n    binauraliser_data* pData=(binauraliser_data*)context;\n    pData->progressBar0_1=value;\n}"
+        "replacement": "#include \"binauraliser_internal.h\"\n#include \"../../../framework/resources/afSTFT/afSTFTlib.h\"\n\n/* Real component access follows SAF's own complex representation. */\nstatic inline float compat_bin_real(float_complex z)\n{\n#if !defined(__cplusplus) && !(__STDC_VERSION__ >= 199901L) && _MSC_VER >= 1900\n    return z._Val[0];\n#else\n    return crealf(z);\n#endif\n}\nstatic inline float compat_bin_imag(float_complex z)\n{\n#if !defined(__cplusplus) && !(__STDC_VERSION__ >= 199901L) && _MSC_VER >= 1900\n    return z._Val[1];\n#else\n    return cimagf(z);\n#endif\n}\nstatic inline float compat_bin_abs(float_complex z)\n{\n    const double re=compat_bin_real(z), im=compat_bin_imag(z);\n    return (float)sqrt(re*re+im*im);\n}\n\nstatic void compat_filterbank_progress(void* context, float value)\n{\n    binauraliser_data* pData=(binauraliser_data*)context;\n    pData->progressBar0_1=value;\n}"
       },
       {
         "old": "    HRIRs2HRTFs_afSTFT(pData->hrirs, pData->N_hrir_dirs, pData->hrir_len, HOP_SIZE, 0, 1, pData->hrtf_fb);",
@@ -99,6 +99,43 @@
       {
         "old": "pData->progressBar0_1 = 0.9f;",
         "replacement": "pData->progressBar0_1 = 0.97f;"
+      },
+      {
+        "old": "    float_complex ipd;",
+        "replacement": "    float ipd;"
+      },
+      {
+        "old": "                    ipd = cmplxf(0.0f, (matlab_fmodf(2.0f*SAF_PI*(pData->freqVector[band]) * itdInterp + SAF_PI, 2.0f*SAF_PI) - SAF_PI)/2.0f);\n                else\n                    ipd = cmplxf(0.0f, 0.0f);\n                h_intrp[band][0] = crmulf(cexpf(ipd), magInterp[band][0]);\n                h_intrp[band][1] = crmulf(conjf(cexpf(ipd)), magInterp[band][1]);",
+        "replacement": "                    ipd = (matlab_fmodf(2.0f*SAF_PI*(pData->freqVector[band]) * itdInterp + SAF_PI, 2.0f*SAF_PI) - SAF_PI)/2.0f;\n                else\n                    ipd = 0.0f;\n                /* Preserve the original opposite-ear phases and magnitudes. */\n                const float phase_re=cosf(ipd), phase_im=sinf(ipd);\n                h_intrp[band][0] = cmplxf(phase_re*magInterp[band][0], phase_im*magInterp[band][0]);\n                h_intrp[band][1] = cmplxf(phase_re*magInterp[band][1], -phase_im*magInterp[band][1]);"
+      },
+      {
+        "old": "        diffuseFieldEqualiseHRTFs(pData->N_hrir_dirs, pData->itds_s, pData->freqVector, HYBRID_BANDS, pData->weights, 1, 0, pData->hrtf_fb);",
+        "replacement": "        pData->progressBar0_1 = 0.973f;\n        diffuseFieldEqualiseHRTFs(pData->N_hrir_dirs, pData->itds_s, pData->freqVector, HYBRID_BANDS, pData->weights, 1, 0, pData->hrtf_fb);\n        pData->progressBar0_1 = 0.979f;"
+      },
+      {
+        "old": "    for(i=0; i<HYBRID_BANDS*NUM_EARS* (pData->N_hrir_dirs); i++)\n        pData->hrtf_fb_mag[i] = cabsf(pData->hrtf_fb[i]);",
+        "replacement": "    pData->progressBar0_1 = 0.985f;\n    for(i=0; i<HYBRID_BANDS*NUM_EARS* (pData->N_hrir_dirs); i++)\n        pData->hrtf_fb_mag[i] = compat_bin_abs(pData->hrtf_fb[i]);\n    pData->progressBar0_1 = 0.99f;"
+      },
+      {
+        "old": "    free(hrtf_vbap_gtable);",
+        "replacement": "    pData->progressBar0_1 = 0.995f;\n    free(hrtf_vbap_gtable);"
+      }
+    ]
+  },
+  {
+    "path": "framework/modules/saf_hrir/saf_hrir.c",
+    "edits": [
+      {
+        "old": "void diffuseFieldEqualiseHRTFs\n(",
+        "replacement": "/* Real component access follows SAF's own complex representation. */\nstatic inline float compat_dfe_real(float_complex z)\n{\n#if !defined(__cplusplus) && !(__STDC_VERSION__ >= 199901L) && _MSC_VER >= 1900\n    return z._Val[0];\n#else\n    return crealf(z);\n#endif\n}\nstatic inline float compat_dfe_imag(float_complex z)\n{\n#if !defined(__cplusplus) && !(__STDC_VERSION__ >= 199901L) && _MSC_VER >= 1900\n    return z._Val[1];\n#else\n    return cimagf(z);\n#endif\n}\nstatic inline float compat_dfe_abs_squared(float_complex z)\n{\n    const double re=compat_dfe_real(z), im=compat_dfe_imag(z);\n    return (float)(re*re+im*im);\n}\n\nvoid diffuseFieldEqualiseHRTFs\n("
+      },
+      {
+        "old": "powf(cabsf(hrtfs[band*NUM_EARS*N_dirs + i*N_dirs + j]), 2.0f)",
+        "replacement": "compat_dfe_abs_squared(hrtfs[band*NUM_EARS*N_dirs + i*N_dirs + j])"
+      },
+      {
+        "old": "                        hrtfs[band*NUM_EARS*N_dirs + i*N_dirs + nd] = ccdivf(hrtfs[band*NUM_EARS*N_dirs + i*N_dirs + nd], cmplxf(hrtf_diff[band*NUM_EARS + i] + 2.23e-8f, 0.0f));",
+        "replacement": "                    {\n                        const int index=band*NUM_EARS*N_dirs+i*N_dirs+nd;\n                        const float denom=hrtf_diff[band*NUM_EARS+i]+2.23e-8f;\n                        const float_complex z=hrtfs[index];\n                        hrtfs[index]=cmplxf(compat_dfe_real(z)/denom, compat_dfe_imag(z)/denom);\n                    }"
       }
     ]
   }
