@@ -124,6 +124,18 @@ foreach ($patch in $patches) {
   Set-Content -Path $target -Value $body -Encoding utf8
 }
 
+# GUI-only compatibility changes; preserve test 5 SAF/DSP patch recipe.
+$guiPatches = Get-Content "$PSScriptRoot/gui-compat.json" -Raw | ConvertFrom-Json
+foreach ($patch in $guiPatches) {
+  $patchRoot = if ($patch.root -eq 'juce') { Join-Path $sp 'SDKs/JUCE' } else { $sp }
+  $target = Join-Path $patchRoot $patch.path
+  $body = (Get-Content $target -Raw).Replace([string][char]13+[string][char]10,[string][char]10)
+  foreach ($edit in $patch.edits) {
+    $body = Replace-Once $body $edit.old $edit.replacement
+  }
+  Set-Content -Path $target -Value $body -Encoding utf8
+}
+
 $cmargs = @(
   '-S', $sp, '-B', "$Root/sparta-build", '-G', 'Visual Studio 17 2022', '-A', 'x64',
   '-DBUILD_PLUGIN_FORMAT_VST2=OFF', '-DBUILD_PLUGIN_FORMAT_VST3=ON',
@@ -146,5 +158,5 @@ if ($bytes[0] -ne 77 -or $bytes[1] -ne 90 -or [BitConverter]::ToUInt32($bytes,$o
 Copy-Item $bundle.FullName $out -Recurse
 Copy-Item "$PSScriptRoot/README.md" $out
 Get-FileHash $pe.FullName -Algorithm SHA256 | Select-Object Algorithm,Hash | ConvertTo-Json | Set-Content "$out/binary-sha256.json"
-Copy-Item "$PSScriptRoot/build.ps1","$PSScriptRoot/README.md","$PSScriptRoot/filterbank-progress.json" $Root
-tar -czf "$Root/source.tar.gz" --exclude=.git -C $Root sparta openblas build.ps1 README.md filterbank-progress.json
+Copy-Item "$PSScriptRoot/build.ps1","$PSScriptRoot/README.md","$PSScriptRoot/filterbank-progress.json","$PSScriptRoot/gui-compat.json" $Root
+tar -czf "$Root/source.tar.gz" --exclude=.git -C $Root sparta openblas build.ps1 README.md filterbank-progress.json gui-compat.json

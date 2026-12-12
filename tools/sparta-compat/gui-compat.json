@@ -1,0 +1,54 @@
+[
+  {
+    "root": "sparta",
+    "path": "audio_plugins/resources/SPARTALookAndFeel.h",
+    "edits": [
+      {
+        "old": "    juce::Typeface::Ptr getTypefaceForFont(const juce::Font& font) override",
+        "replacement": "    // Explicit embedded typeface, matching the fixed captions that render in Wine.\n    static juce::Font compatFont(float height, bool bold = false)\n    {\n        static auto regular = juce::Typeface::createSystemTypefaceFor(\n            BinaryData::InterRegular_ttf, BinaryData::InterRegular_ttfSize);\n        static auto strong = juce::Typeface::createSystemTypefaceFor(\n            BinaryData::InterBold_ttf, BinaryData::InterBold_ttfSize);\n        return juce::Font(juce::FontOptions(bold ? strong : regular).withHeight(height));\n    }\n\n    SPARTALookAndFeel()\n    {\n        setColour(juce::PopupMenu::backgroundColourId, juce::Colour(0xff20323c));\n        setColour(juce::PopupMenu::textColourId, juce::Colours::white);\n        setColour(juce::PopupMenu::headerTextColourId, juce::Colours::white);\n        setColour(juce::PopupMenu::highlightedTextColourId, juce::Colours::white);\n        setColour(juce::PopupMenu::highlightedBackgroundColourId, juce::Colour(0xff285f79));\n        setColour(juce::ComboBox::textColourId, juce::Colours::white);\n        setColour(juce::Label::textColourId, juce::Colours::white);\n        setColour(juce::TextEditor::textColourId, juce::Colours::white);\n        setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff202c34));\n        setColour(juce::TextEditor::highlightColourId, juce::Colour(0xff285f79));\n        setColour(juce::TextEditor::highlightedTextColourId, juce::Colours::white);\n        setColour(juce::Slider::textBoxTextColourId, juce::Colours::white);\n        setColour(juce::Slider::textBoxBackgroundColourId, juce::Colour(0xff202c34));\n    }\n\n    juce::Font getLabelFont(juce::Label& label) override\n    {\n        const auto font = label.getFont();\n        return compatFont(juce::jmax(8.0f, font.getHeight()), font.isBold());\n    }\n\n    juce::Font getComboBoxFont(juce::ComboBox& box) override\n    {\n        return compatFont(juce::jlimit(8.0f, 15.0f, (float) box.getHeight() - 4.0f));\n    }\n\n    juce::Font getPopupMenuFont() override { return compatFont(15.0f); }\n\n    void drawPopupMenuBackground(juce::Graphics& g, int width, int height) override\n    {\n        g.fillAll(juce::Colour(0xff20323c));\n        g.setColour(colourOutline.withAlpha(0.75f));\n        g.drawRect(0, 0, width, height);\n    }\n\n    juce::Typeface::Ptr getTypefaceForFont(const juce::Font& font) override"
+      },
+      {
+        "old": "        // Skip styling for labels that belong to ComboBoxes\n        auto* combo = dynamic_cast<ComboBox*>(label.getParentComponent());\n        if (combo) {\n            LookAndFeel_V4::drawLabel(g, label);\n            return;\n        }",
+        "replacement": "        // Use the same explicit embedded-font drawing path as the fixed captions.\n        if (dynamic_cast<ComboBox*>(label.getParentComponent()) != nullptr) {\n            if (!label.isBeingEdited())\n                ::drawLabel(g, label.getLocalBounds().reduced(3, 0), label.getText(),\n                            juce::jlimit(8.0f, 15.0f, (float) label.getHeight()-2.0f),\n                            label.getJustificationType(),\n                            juce::Colours::white.withAlpha(label.isEnabled() ? 1.0f : 0.5f),\n                            juce::Font::plain);\n            return;\n        }"
+      },
+      {
+        "old": "            g.setColour(Colours::white);\n            g.setFont(getLabelFont(label));\n            g.drawText(label.getText(), label.getLocalBounds().reduced(3),\n                       label.getJustificationType(), true);",
+        "replacement": "            ::drawLabel(g, label.getLocalBounds().reduced(3, 0), label.getText(),\n                        juce::jlimit(8.0f, 15.0f, (float) label.getHeight()-2.0f),\n                        label.getJustificationType(), juce::Colours::white,\n                        juce::Font::plain);"
+      },
+      {
+        "old": "            g.setColour(Colours::white);\n            g.setFont(15.0f);\n            g.drawText(textToShow, bounds.toNearestInt(), Justification::centred);",
+        "replacement": "            ::drawLabel(g, bounds.toNearestInt(), textToShow, 15.0f,\n                        juce::Justification::centred, juce::Colours::white, juce::Font::plain);"
+      }
+    ]
+  },
+  {
+    "root": "sparta",
+    "path": "audio_plugins/_SPARTA_binauraliser_/src/PluginEditor.cpp",
+    "edits": [
+      {
+        "old": "    setLookAndFeel(&LAF);",
+        "replacement": "    setLookAndFeel(&LAF);\n    te_oscport->setFont(SPARTALookAndFeel::compatFont(14.0f));\n    te_oscport->setColour(juce::TextEditor::textColourId, juce::Colours::white);\n    te_oscport->setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff202c34));\n    te_oscport->applyFontToAllText(SPARTALookAndFeel::compatFont(14.0f), true);"
+      }
+    ]
+  },
+  {
+    "root": "sparta",
+    "path": "audio_plugins/_SPARTA_binauraliser_/CMakeLists.txt",
+    "edits": [
+      {
+        "old": "    JUCE_WEB_BROWSER=0",
+        "replacement": "    PLUGIN_EDITOR_DISABLE_OPENGL=1\n    JUCE_WEB_BROWSER=0"
+      }
+    ]
+  },
+  {
+    "root": "juce",
+    "path": "modules/juce_gui_basics/native/juce_Windowing_windows.cpp",
+    "edits": [
+      {
+        "old": "    return new HWNDComponentPeer { *this, styleFlags, (HWND) parentHWND, false, 1 };",
+        "replacement": "    // Compatibility build: GDI/software renderer for editor and popup peers.\n    return new HWNDComponentPeer { *this, styleFlags, (HWND) parentHWND, false, 0 };"
+      }
+    ]
+  }
+]
