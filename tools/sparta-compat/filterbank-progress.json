@@ -36,11 +36,27 @@
       },
       {
         "old": "        afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB);",
-        "replacement": "        if(nd==0){\n            afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB, progress, context, 0.85f);\n            if(progress) progress(context,0.88f);\n        }\n        else {\n            if(progress) progress(context,0.881f+0.017f*(float)nd/(float)N_dirs);\n            afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB, NULL, NULL, 0.0f);\n        }"
+        "replacement": "        if(nd==0){\n            afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB, progress, context, 0.89f);\n            if(progress) progress(context,0.92f);\n        }\n        else {\n            if(progress) progress(context,0.93f+0.03f*(float)nd/(float)N_dirs);\n            afAnalyse(ir, SAF_MAX(ir_len,hopSize)+ir_pad, nCH, hopSize, LDmode, hybridmode, irFB, NULL, NULL, 0.0f);\n        }"
       },
       {
         "old": "    free(centerImpulseFB);\n    free(ir);\n    free(irFB);\n}",
-        "replacement": "    free(centerImpulseFB);\n    free(ir);\n    free(irFB);\n    if(progress) progress(context,0.899f);\n}\n\nvoid afSTFT_FIRtoFilterbankCoeffs(float* hIR, int N_dirs, int nCH, int ir_len,\n                                 int hopSize, int LDmode, int hybridmode, float_complex* hFB)\n{\n    afSTFT_FIRtoFilterbankCoeffs_progress(hIR,N_dirs,nCH,ir_len,hopSize,LDmode,hybridmode,hFB,NULL,NULL);\n}"
+        "replacement": "    free(centerImpulseFB);\n    free(ir);\n    free(irFB);\n    if(progress) progress(context,0.965f);\n}\n\nvoid afSTFT_FIRtoFilterbankCoeffs(float* hIR, int N_dirs, int nCH, int ir_len,\n                                 int hopSize, int LDmode, int hybridmode, float_complex* hFB)\n{\n    afSTFT_FIRtoFilterbankCoeffs_progress(hIR,N_dirs,nCH,ir_len,hopSize,LDmode,hybridmode,hFB,NULL,NULL);\n}"
+      },
+      {
+        "old": "void afSTFT_FIRtoFilterbankCoeffs_progress\n(",
+        "replacement": "/* Squared complex magnitude without a complex abs or pow runtime call.\n * Double intermediates avoid premature float underflow/overflow.\n * The float result is mathematically equivalent to |z|^2, not bit-identical. */\nstatic float compat_abs_squared(float_complex z)\n{\n#if !defined(__cplusplus) && !(__STDC_VERSION__ >= 199901L) && _MSC_VER >= 1900\n    const double re = z._Val[0], im = z._Val[1];\n#else\n    const double re = crealf(z), im = cimagf(z);\n#endif\n    return (float)(re*re + im*im);\n}\n\nvoid afSTFT_FIRtoFilterbankCoeffs_progress\n("
+      },
+      {
+        "old": "    centerImpulseFB_energy = calloc1d(nBands, sizeof(float));\n    for(i=0; i<nBands; i++)\n        for(t=0; t<nTimeSlots; t++)\n            centerImpulseFB_energy[i] += powf(cabsf(centerImpulseFB[i*nTimeSlots + t]), 2.0f);",
+        "replacement": "    centerImpulseFB_energy = calloc1d(nBands, sizeof(float));\n    if(progress) progress(context,0.85f);\n    for(i=0; i<nBands; i++)\n        for(t=0; t<nTimeSlots; t++)\n            centerImpulseFB_energy[i] += compat_abs_squared(centerImpulseFB[i*nTimeSlots + t]);\n    if(progress) progress(context,0.86f);"
+      },
+      {
+        "old": "    irFB = calloc1d(nBands*nTimeSlots*nCH,sizeof(float_complex));\n    for(nd=0; nd<N_dirs; nd++){",
+        "replacement": "    if(progress) progress(context,0.87f);\n    irFB = calloc1d(nBands*nTimeSlots*nCH,sizeof(float_complex));\n    if(progress) progress(context,0.88f);\n    for(nd=0; nd<N_dirs; nd++){"
+      },
+      {
+        "old": "powf(cabsf(irFB[i*nTimeSlots*nCH + t*nCH + nm]), 2.0f)",
+        "replacement": "compat_abs_squared(irFB[i*nTimeSlots*nCH + t*nCH + nm])"
       }
     ]
   },
@@ -66,7 +82,11 @@
       },
       {
         "old": "    /* calculate magnitude responses */\n    pData->hrtf_fb_mag",
-        "replacement": "    /* calculate magnitude responses */\n    pData->progressBar0_1 = 0.95f;\n    pData->hrtf_fb_mag"
+        "replacement": "    /* calculate magnitude responses */\n    pData->progressBar0_1 = 0.98f;\n    pData->hrtf_fb_mag"
+      },
+      {
+        "old": "pData->progressBar0_1 = 0.9f;",
+        "replacement": "pData->progressBar0_1 = 0.97f;"
       }
     ]
   }
