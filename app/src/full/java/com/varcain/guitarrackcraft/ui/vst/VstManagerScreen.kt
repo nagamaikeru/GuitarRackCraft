@@ -90,6 +90,7 @@ fun VstManagerScreen(onNavigateBack: () -> Unit) {
     var entries by remember { mutableStateOf(VstRegistry.read(context)) }
     var executables by remember { mutableStateOf(VstExecutableRegistry.read(context)) }
     var importingName by remember { mutableStateOf<String?>(null) }
+    var sofaFiles by remember { mutableStateOf(SofaLibrary.list(context)) }
 
     var blockingOperation by remember { mutableStateOf<String?>(null) }
 
@@ -228,6 +229,28 @@ fun VstManagerScreen(onNavigateBack: () -> Unit) {
         }
     }
 
+    val sofaPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            blockingOperation = "Importing SOFA files"
+            val results = try {
+                withContext(Dispatchers.IO) {
+                    val messages = uris.map { uri ->
+                        runCatching { SofaLibrary.importFile(context, uri) }
+                            .fold({ "Saved " + it.name }, { "Import failed: " + (it.message ?: "unknown error") })
+                    }
+                    messages + SofaLibrary.syncRegisteredSparta(context)
+                }
+            } finally {
+                blockingOperation = null
+            }
+            sofaFiles = SofaLibrary.list(context)
+            Toast.makeText(context, results.joinToString("\n"), Toast.LENGTH_LONG).show()
+        }
+    }
+
     BackHandler(enabled = blockingOperation != null) { }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -274,6 +297,24 @@ fun VstManagerScreen(onNavigateBack: () -> Unit) {
                         Spacer(Modifier.height(20.dp))
                     }
                     item {
+                        Text("Custom HRTF / SOFA", style = MaterialTheme.typography.titleMedium)
+                        Text("Import .sofa files here, then use the browse button in SPARTA compatibility test 7 or later. Files are copied without conversion. Stop playback before changing HRTF.",
+                            style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(onClick = { sofaPickerLauncher.launch(arrayOf("*/*")) },
+                            enabled = blockingOperation == null, modifier = Modifier.fillMaxWidth()) {
+                            Text("Import SOFA files…")
+                        }
+                        if (sofaFiles.isEmpty()) Text("No SOFA files imported.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    items(sofaFiles, key = { "sofa-" + it.name }) { f ->
+                        Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                            Text(f.name, style = MaterialTheme.typography.bodyMedium)
+                            Text("C:/GRC-HRTF/" + f.name, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Divider()
+                    }
+                    item {
+                        Spacer(Modifier.height(16.dp))
                         Text(
                             "Imported VSTs",
                             style = MaterialTheme.typography.titleMedium
