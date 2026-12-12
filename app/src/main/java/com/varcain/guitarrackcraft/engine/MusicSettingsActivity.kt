@@ -127,16 +127,54 @@ class MusicSettingsActivity : Activity() {
         if(mode==0) { button("Open audio file") { pick("audio","audio/*") }; return }
         if(mode==2) label("Experimental exclusive routing, Android 12+. Select one app and start its permitted media playback. No screen sharing or mute confirmation. If the device cannot safely open the route, capture stops. Stop restores normal audio.")
         else label("Android captures permitted media from the selected app. Start source playback after starting capture. When prompted, check whether original audio becomes silent before confirming. Processed audio stays paused until confirmation.")
+        // Favorites are UI-only: never change the selected package by row number after sorting.
+        packages=emptyList()
+        label("Source app · favorites (★) appear first")
         apps=spinner(emptyList())
+        val appPicker=apps
+        var availableApps=emptyList<SourceAppChoice>()
+        var favorites=prefs.getStringSet("sourceAppFavorites",emptySet()).orEmpty().toSet()
+        val favoriteButton=button("Add selected app to favorites") {}
+        favoriteButton.isEnabled=false
+        fun selectedPackage()=packages.getOrNull(appPicker.selectedItemPosition).orEmpty()
+        fun refreshFavoriteButton() {
+            val selected=selectedPackage()
+            favoriteButton.isEnabled=selected.isNotBlank()
+            favoriteButton.text=if(selected in favorites) "★ Remove selected app from favorites"
+                else "☆ Add selected app to favorites"
+        }
+        fun refreshApps(preferred: String) {
+            val ordered=orderSourceApps(availableApps,favorites)
+            packages=ordered.map { it.packageName }
+            appPicker.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,
+                ordered.map { (if(it.packageName in favorites) "★ " else "")+it.label+" · "+it.packageName })
+            val index=sourceAppSelectionIndex(ordered,preferred)
+            if(index>=0) appPicker.setSelection(index)
+            refreshFavoriteButton()
+        }
+        appPicker.onItemSelectedListener=object: AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?,view: View?,position: Int,id: Long) {
+                refreshFavoriteButton()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) { refreshFavoriteButton() }
+        }
+        favoriteButton.setOnClickListener {
+            val selected=selectedPackage()
+            if(selected.isNotBlank()) {
+                favorites=if(selected in favorites) favorites-selected else favorites+selected
+                prefs.edit().putStringSet("sourceAppFavorites",favorites.toSet()).apply()
+                refreshApps(selected)
+            }
+        }
         background {
             val list=packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0)
                 .filter { it.activityInfo.applicationInfo.uid!=android.os.Process.myUid() }
-                .distinctBy { it.activityInfo.packageName }.sortedBy { it.loadLabel(packageManager).toString().lowercase() }
+                .distinctBy { it.activityInfo.packageName }
+                .map { SourceAppChoice(it.activityInfo.packageName,it.loadLabel(packageManager).toString()) }
             runOnUiThread {
-                if(tab==0 && mode!=0 && !isDestroyed) {
-                    packages=list.map { it.activityInfo.packageName }
-                    apps.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,list.map { it.loadLabel(packageManager).toString()+" · "+it.activityInfo.packageName })
-                    apps.setSelection(maxOf(0,packages.indexOf(prefs.getString("package",""))))
+                if(tab==0 && mode!=0 && !isDestroyed && apps===appPicker) {
+                    availableApps=list
+                    refreshApps(prefs.getString("package","").orEmpty())
                 }
             }
         }
