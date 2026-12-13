@@ -162,6 +162,7 @@ class HeadTrackingActivity : ComponentActivity() {
         values = label("Yaw 0.0°   Pitch 0.0°   Roll 0.0°")
         start = button("Start camera tracking") {
             if (requested || session != null) return@button
+            if (HeadBridgeService.running()) { state.text="Stop the external bridge first."; return@button }
             requested = true
             controls()
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) begin()
@@ -173,6 +174,7 @@ class HeadTrackingActivity : ComponentActivity() {
             state.text = "Recenter on next valid face."
         }
         test = button("OSC test (Yaw +45°)") {
+            if (HeadBridgeService.running()) { state.text="Stop the external bridge first."; return@button }
             try {
                 val (address,p) = destination()
                 testSender?.close()

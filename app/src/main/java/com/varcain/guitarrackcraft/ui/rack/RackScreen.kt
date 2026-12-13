@@ -529,11 +529,19 @@ fun RackScreen(
                                 )
                                 if (com.varcain.guitarrackcraft.BuildConfig.HAS_VST_HOST) {
                                     DropdownMenuItem(
-                                        text = { Text("Head tracking / OSC") },
+                                        text = { Text("Camera head tracking (experimental)") },
                                         onClick = {
                                             showOverflowMenu = false
                                             context.startActivity(Intent().setClassName(context,
                                                 "com.varcain.guitarrackcraft.headtracking.HeadTrackingActivity"))
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("External head tracking / OSC bridge") },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            context.startActivity(Intent().setClassName(context,
+                                                "com.varcain.guitarrackcraft.headtracking.HeadBridgeActivity"))
                                         }
                                     )
                                     DropdownMenuItem(

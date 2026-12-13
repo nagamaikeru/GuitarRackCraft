@@ -19,7 +19,7 @@ internal object MusicDiagnostics {
     // Keep state changes and errors independently of the high-volume PCM/snapshot ring.
     private val criticalHistory=ArrayDeque<JSONObject>()
     private var criticalDropped=0L
-    private val periodicKinds=setOf("sample","capture_pcm","capture_sessions","head_tracking_timing")
+    private val periodicKinds=setOf("sample","capture_pcm","capture_sessions","head_tracking_timing","external_head_bridge_timing")
     private var sampler: ScheduledFuture<*>?=null
     private var wallStart=0L
     private var monoStart=0L
