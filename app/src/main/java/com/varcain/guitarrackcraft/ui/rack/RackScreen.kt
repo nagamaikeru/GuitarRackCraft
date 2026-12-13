@@ -529,6 +529,14 @@ fun RackScreen(
                                 )
                                 if (com.varcain.guitarrackcraft.BuildConfig.HAS_VST_HOST) {
                                     DropdownMenuItem(
+                                        text = { Text("Head tracking / OSC") },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            context.startActivity(Intent().setClassName(context,
+                                                "com.varcain.guitarrackcraft.headtracking.HeadTrackingActivity"))
+                                        }
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("Check for Updates") },
                                         onClick = {
                                             showOverflowMenu = false

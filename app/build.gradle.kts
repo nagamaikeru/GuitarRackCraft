@@ -278,6 +278,11 @@ dependencies {
     // VST hosting (wine + FEX, ~1 GB) — only in the `full` flavor, never in
     // `playstore`.
     "fullImplementation"(project(":vsthost_lib"))
+    // Foreground, on-device camera head pose; independent of the audio engine.
+    "fullImplementation"("androidx.camera:camera-camera2:1.4.2")
+    "fullImplementation"("androidx.camera:camera-lifecycle:1.4.2")
+    "fullImplementation"("androidx.camera:camera-view:1.4.2")
+    "fullImplementation"("com.google.mlkit:face-detection:16.1.7")
 
     // Core Android
     implementation(libs.androidx.core.ktx)
