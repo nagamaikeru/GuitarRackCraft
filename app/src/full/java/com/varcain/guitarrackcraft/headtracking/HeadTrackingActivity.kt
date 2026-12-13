@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicLong
 /** Explicit foreground-only camera tracking. No pictures stored or uploaded. */
 class HeadTrackingActivity : ComponentActivity() {
     private lateinit var previewView: PreviewView
+    private lateinit var poseView: HeadPoseView
     private lateinit var ip: EditText
     private lateinit var port: EditText
     private lateinit var state: TextView
@@ -101,6 +102,19 @@ class HeadTrackingActivity : ComponentActivity() {
         port = field(prefs.getInt("port",9000).toString(), true)
         previewView = PreviewView(this).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE }
         root.addView(previewView, LinearLayout.LayoutParams(-1, (210 * resources.displayMetrics.density).toInt()))
+        val showCamera = CheckBox(this).apply {
+            text = "Show camera preview"
+            isChecked = prefs.getBoolean("show_camera", true)
+            previewView.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
+            setOnCheckedChangeListener { _, checked ->
+                previewView.visibility = if (checked) android.view.View.VISIBLE else android.view.View.GONE
+                prefs.edit().putBoolean("show_camera", checked).apply()
+            }
+        }
+        root.addView(showCamera)
+        poseView = HeadPoseView(this)
+        root.addView(poseView, LinearLayout.LayoutParams(-1, (180 * resources.displayMetrics.density).toInt()))
+        label("Left: filtered camera angles before inversion. Right: OSC output after inversion. Front view: +yaw nose right, +pitch nose up, +roll counterclockwise.")
         state = label("Stopped")
         values = label("Yaw 0.0°   Pitch 0.0°   Roll 0.0°")
         start = button("Start camera tracking") {
@@ -113,6 +127,7 @@ class HeadTrackingActivity : ComponentActivity() {
         stop = button("Stop tracking") { end("Stopped") }
         recenter = button("Recenter / look straight") {
             zero = raw; last = null
+            // Update the model only when a new pose is queued for OSC.
             state.text = if (raw == null) "Recenter on next valid face." else "Centered."
         }
         test = button("OSC test (Yaw +45°)") {
@@ -121,7 +136,10 @@ class HeadTrackingActivity : ComponentActivity() {
                 testSender?.close()
                 val sender = Sender(address,p) { message -> main.execute { if (!isDestroyed) state.text = message } }
                 testSender = sender
-                sender.send(HeadAngles(45f,0f,0f))
+                val angle = HeadAngles(45f,0f,0f)
+                sender.send(angle)
+                poseView.showTest(angle)
+                values.text = "Test OSC: Yaw 45.0°   Pitch 0.0°   Roll 0.0°"
                 state.text = "Test queued: +45° yaw. Check SPARTA."
             } catch(e: Exception) { state.text = "Invalid destination: ${e.message}" }
         }
@@ -176,6 +194,8 @@ class HeadTrackingActivity : ComponentActivity() {
             session = sender
             zero = null; raw = null; last = null; lastFaceId = null; lastSeen = 0L
             frames = 0; startedAt = SystemClock.elapsedRealtime(); lastLog = 0
+            poseView.reset()
+            values.text = "Yaw 0.0°   Pitch 0.0°   Roll 0.0°"
             state.text = "Opening front camera..."
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             controls()
@@ -224,6 +244,7 @@ class HeadTrackingActivity : ComponentActivity() {
                     if (face == null) {
                         raw = null; last = null
                         if (now-lastSeen > 1000) lastFaceId = null
+                        poseView.hold("Face lost - holding")
                         state.text = "Face lost or multiple faces. Holding last angle; no OSC sent."
                         return@addOnCompleteListener
                     }
@@ -237,6 +258,7 @@ class HeadTrackingActivity : ComponentActivity() {
                     last = filtered
                     val out = HeadOsc.invert(filtered,invertYaw.isChecked,invertPitch.isChecked,invertRoll.isChecked)
                     sender.send(out)
+                    poseView.update(filtered, out)
                     frames++
                     val fps = frames * 1000.0 / (now-startedAt).coerceAtLeast(1)
                     val ms = now-captured
@@ -266,6 +288,7 @@ class HeadTrackingActivity : ComponentActivity() {
         detector?.close(); detector = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         raw = null; zero = null; last = null; lastFaceId = null
+        poseView.hold("Stopped - last pose")
         state.text = message
         Log.i("GRC-HeadTracking",message)
         controls()
