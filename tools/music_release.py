@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Publish metadata and optionally the previous stable release's exact delta."""
+"""Publish metadata and exact deltas from up to three previous stable releases."""
 import argparse
 import json
 import re
@@ -62,8 +62,9 @@ def prepare(args):
     tag = f"music-v{args.name}"
     if any(row["tagName"] == tag for row in tags):
         raise ValueError("release tag already published or staged")
-    old_tag = next((r["tagName"] for r in tags if r["tagName"].startswith("music-v") and not r["isDraft"]), None)
-    if old_tag:
+    old_tags = [r["tagName"] for r in tags
+                if re.fullmatch(r"music-v\d+\.\d+\.\d+", r["tagName"]) and not r["isDraft"]][:3]
+    for old_tag in old_tags:
         with tempfile.TemporaryDirectory() as directory:
             old_dir = Path(directory)
             def download(pattern):
@@ -86,7 +87,8 @@ def prepare(args):
                 apply(old, delta, restored)
                 if info(restored, args.apksigner) != pinned:
                     raise ValueError("reconstructed APK failed signature verification")
-                manifest["deltas"].append({"baseSha256": report["baseSha256"], **asset(delta)})
+                manifest["deltas"].append({"baseVersionCode": old_code,
+                                           "baseSha256": report["baseSha256"], **asset(delta)})
             else:
                 delta.unlink()
             print(json.dumps(report, indent=2))

@@ -41,7 +41,7 @@ class UpdateActivity : Activity() {
             setPadding(padding, padding, padding, padding)
         }
         status = TextView(this).also(layout::addView)
-        details = TextView(this).also(layout::addView)
+        details = TextView(this).apply { setTextIsSelectable(true) }.also(layout::addView)
         bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
         layout.addView(bar)
         check = button("Check for Updates") { search() }
@@ -71,7 +71,11 @@ class UpdateActivity : Activity() {
         download.isEnabled = transfer == null && plan != null && ready == null
         pause.isEnabled = transfer != null
         install.isEnabled = transfer == null && ready != null
-        download.text = if (useFull) "Download / resume full APK" else "Download / resume"
+        download.text = when {
+            useFull || (plan != null && plan?.patch == null) -> "Download / resume full APK"
+            plan?.patch != null -> "Download / resume delta"
+            else -> "Download / resume"
+        }
     }
     private fun search() {
         plan = null; ready = null; useFull = false
@@ -82,11 +86,9 @@ class UpdateActivity : Activity() {
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 plan = found
-                useFull = found?.let {
-                    val hash = it.release.full.sha256
-                    val partial = File(MusicUpdates.directory(this), "$hash.part")
-                    it.patch != null && partial.length() > 0
-                } == true
+                // Always prefer a verified matching delta. A stale partial full APK
+                // must not silently override it on the next check.
+                useFull = false
                 if (found == null) status.text = "This installation is up to date"
                 else {
                     val release = found.release
@@ -95,6 +97,7 @@ class UpdateActivity : Activity() {
                     details.text = buildString {
                         appendLine(if (patch == null) "Full APK · ${size(release.full.bytes)}"
                         else "Delta · ${size(patch.bytes)}  ·  Full APK ${size(release.full.bytes)}")
+                        appendLine(found.diagnostic())
                         if (release.notes.isNotBlank()) append(release.notes)
                     }
                 }
@@ -115,7 +118,10 @@ class UpdateActivity : Activity() {
                 runOnUiThread {
                     if (isDestroyed) return@runOnUiThread
                     useFull = true
-                    status.text = "Delta failed. Download the full APK (${size(selected.release.full.bytes)}) to continue."
+                    val cause = e.cause?.message ?: e.message ?: "unknown error"
+                    android.util.Log.w("GRC-Update", "Delta failed: $cause", e)
+                    status.text = "Delta failed: $cause. Tap Download full APK to continue, or Check for Updates to retry delta."
+                    details.text = "Full APK fallback · ${size(selected.release.full.bytes)}\n" + selected.diagnostic()
                 }
             }
         }

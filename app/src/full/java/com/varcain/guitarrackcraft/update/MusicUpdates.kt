@@ -26,10 +26,23 @@ internal object MusicUpdates {
     private val http = OkHttpClient.Builder().followSslRedirects(false).build()
 
     data class Asset(val name: String, val bytes: Long, val sha256: String)
-    data class Patch(val base: String, val asset: Asset)
+    data class Patch(val base: String, val asset: Asset, val baseCode: Long? = null)
     data class Release(val tag: String, val name: String, val code: Long, val certificate: String,
                        val notes: String, val full: Asset, val patches: List<Patch>)
-    data class Plan(val release: Release, val installedApk: File, val patch: Patch?)
+    data class Plan(val release: Release, val installedApk: File, val patch: Patch?,
+                    val installedCode: Long, val installedName: String, val installedHash: String?,
+                    val reason: String) {
+        fun diagnostic(): String = buildString {
+            appendLine("Installed: $installedName (code $installedCode)")
+            appendLine("Target: ${release.name} (code ${release.code})")
+            appendLine(reason)
+            if (installedHash != null) appendLine("Installed APK SHA-256: $installedHash")
+            if (release.patches.isNotEmpty()) {
+                appendLine("Available delta bases:")
+                release.patches.forEach { appendLine("${it.baseCode ?: it.asset.name}: ${it.base}") }
+            }
+        }.trimEnd()
+    }
     class BadAsset(message: String) : IOException(message)
     class DeltaFailed(cause: Exception) : IOException("Delta verification or reconstruction failed", cause)
 
@@ -102,7 +115,7 @@ internal object MusicUpdates {
                     val row = patches.getJSONObject(index)
                     val base = row.getString("baseSha256")
                     require(sha.matches(base))
-                    Patch(base, row.readAsset())
+                    Patch(base, row.readAsset(), row.optLong("baseVersionCode", -1).takeIf { it > 0 })
                 }.filter { it.asset.bytes < full.bytes }
                 release = Release(selected, data.getString("versionName"), code, signer,
                     item.optString("body").take(8000), full, options)
@@ -116,11 +129,21 @@ internal object MusicUpdates {
             "The installed APK uses a different signing key. Android requires the same key to preserve app data."
         }
         val base = File(ctx.applicationInfo.sourceDir)
-        val patch = if (latest.patches.isNotEmpty() && ctx.applicationInfo.splitSourceDirs.isNullOrEmpty()) {
-            val hash = ApkDelta.sha256(base, transfer::check)
-            latest.patches.find { it.base == hash }
-        } else null
-        return Plan(latest, base, patch)
+        val split = !ctx.applicationInfo.splitSourceDirs.isNullOrEmpty()
+        val hash = if (latest.patches.isNotEmpty() && !split)
+            ApkDelta.sha256(base, transfer::check) else null
+        val patch = latest.patches.filter { it.base == hash }.minByOrNull { it.asset.bytes }
+        val reason = when {
+            patch != null -> "Delta available: installed APK matches exactly."
+            latest.patches.isEmpty() -> "Full APK required: no delta published."
+            split -> "Full APK required: installed package has split APKs."
+            latest.patches.all { it.baseCode != null && it.baseCode != installed.code() } ->
+                "Full APK required: no delta for installed version."
+            else -> "Full APK required: installed APK SHA-256 does not match a published delta base."
+        }
+        val plan = Plan(latest, base, patch, installed.code(), installed.versionName ?: "unknown", hash, reason)
+        android.util.Log.i("GRC-Update", plan.diagnostic())
+        return plan
     }
 
     private fun download(release: Release, file: Asset, destination: File, transfer: Transfer, progress: (Long) -> Unit) {
