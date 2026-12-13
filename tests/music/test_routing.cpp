@@ -103,6 +103,16 @@ int main() {
     assert(e.offerMusic(22,many.data(),4096)==4096);
     for(int i=0;e.buffered()<1024 && i<2000;i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     assert(e.buffered()==1024);
+    // An endpoint can request a larger callback than its reported burst.
+    // A partial remainder must not prevent the worker from filling again.
+    e.wavPlay();
+    std::array<float,2400> big{};
+    e.onAudioReady(oboe::mockStream,big.data(),1200);
+    assert(e.diagnostics()[61]>=1712);
+    for(int i=0;e.buffered()<1200 && i<2000;i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    assert(e.buffered()>=1200);
+    e.onAudioReady(oboe::mockStream,big.data(),1200);
+    assert(e.getWavPositionSec()==1200.0/48000);
     oboe::mockFastGranted=false;
     assert(e.beginMusic(23,48000,0,1,7,20,512));
     auto fallback=e.diagnostics();

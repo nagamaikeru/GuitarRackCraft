@@ -22,6 +22,7 @@
 
 #include <oboe/Oboe.h>
 #include <atomic>
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -203,6 +204,10 @@ private:
     int outputBufferRequest_ = 2048;
     bool headTrackingProfile_ = false, openedHeadTrackingProfile_ = false;
     std::atomic<int> actualLowLatency_{0}, actualBurst_{0};
+    std::atomic<uint32_t> headTrackingQueueFloor_{0};
+    uint32_t effectiveRenderTarget() const {
+        return headTrackingProfile_ ? std::max(renderTarget_,headTrackingQueueFloor_.load(std::memory_order_relaxed)) : renderTarget_;
+    }
     std::atomic<int> streamRate_{0}, hardwareRate_{0}, androidCapacity_{0}, androidBuffer_{0}, vstRate_{0};
     std::atomic<uint32_t> warmupFrames_{2048};
     std::atomic<float> inputGain_{1}, outputGain_{1};

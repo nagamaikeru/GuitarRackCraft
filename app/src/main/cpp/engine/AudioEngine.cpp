@@ -96,6 +96,7 @@ bool AudioEngine::beginMusic(int64_t token, int rate, int64_t startFrame, double
     quiesce();
     loaded_=false; playing_=false;
     headTrackingProfile_ = outputFrames == 512; // reserved explicit profile; old presets unchanged
+    headTrackingQueueFloor_=0;
     outputBufferRequest_=std::clamp(outputFrames, 1024, 8192);
     prefetchMs=std::clamp(prefetchMs, 20, live ? 250 : 1000);
     primeTarget_=static_cast<uint32_t>(int64_t(rate)*prefetchMs/1000);
@@ -188,8 +189,9 @@ void AudioEngine::render() {
         const uint32_t n=std::min(kMusicBlock,sourceAvailable);
         if (!n && end) { renderedEnd_=true; break; }
         if (routeMuted_ || !n ||
-            (n<kMusicBlock && !end) || outputQueue_.available()>=renderTarget_ ||
-            (headTrackingProfile_ && outputQueue_.available()+n>renderTarget_)) {
+            (n<kMusicBlock && !end) || outputQueue_.available()>=effectiveRenderTarget()) {
+            // Finish a whole VST block; occupancy may exceed target by <512 frames.
+            // A hard cap here can deadlock re-priming with a fractional callback remainder.
             std::this_thread::sleep_for(playing_ ? 1ms : 5ms); continue;
         }
         auto t=std::chrono::steady_clock::now();
@@ -285,6 +287,13 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(oboe::AudioStream* stream,voi
             lastCallback_=now;
             lastCallbackFrames_=frames;
             const bool end=renderedEnd_.load();
+            if (headTrackingProfile_) {
+                // Real callback sizes can exceed the nominal hardware burst, especially
+                // after a route change. Grow the queue target before re-priming.
+                const uint32_t need=static_cast<uint32_t>(frames)+kMusicBlock;
+                auto floor=headTrackingQueueFloor_.load(std::memory_order_relaxed);
+                while(need>floor && !headTrackingQueueFloor_.compare_exchange_weak(floor,need,std::memory_order_relaxed)) {}
+            }
             const auto available=outputQueue_.available();
             if (startedOutput_ && !end) MusicTelemetry::markMin(telemetry_.outputMin,available);
             if (primed_ && !end && available<static_cast<uint32_t>(frames)) {
@@ -395,6 +404,11 @@ bool AudioEngine::createAudioStreams(float rate) {
     openedHeadTrackingProfile_=headTrackingProfile_;
     actualLowLatency_=fast ? 1 : 0;
     actualBurst_=outputStream_->getFramesPerBurst();
+    if(headTrackingProfile_) {
+        const auto need=std::max<uint32_t>(fast ? 1024 : 2048,2*std::max(1,actualBurst_.load()));
+        auto floor=headTrackingQueueFloor_.load(std::memory_order_relaxed);
+        while(need>floor && !headTrackingQueueFloor_.compare_exchange_weak(floor,need,std::memory_order_relaxed)) {}
+    }
     streamGeneration_.fetch_add(1,std::memory_order_relaxed);
     callbacksAtOpen_=lifetimeCallbacks_.load(std::memory_order_relaxed);
     const auto& s=outputStream_;
@@ -465,7 +479,7 @@ std::array<int64_t,AudioEngine::kDiagnosticFields> AudioEngine::diagnostics() co
     std::unique_lock lock(control_,std::try_to_lock);
     const int state=!lock ? -2 : outputStream_ ? static_cast<int>(outputStream_->getState()) : -1;
     const int64_t sourceLimit=lock ? static_cast<int64_t>(sourceLimit_) : -1;
-    const int64_t renderTarget=lock ? static_cast<int64_t>(renderTarget_) : -1;
+    const int64_t renderTarget=lock ? static_cast<int64_t>(effectiveRenderTarget()) : -1;
     const auto last=lastCallbackMs_.load(std::memory_order_relaxed);
     const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
