@@ -19,7 +19,7 @@ internal object MusicDiagnostics {
     // Keep state changes and errors independently of the high-volume PCM/snapshot ring.
     private val criticalHistory=ArrayDeque<JSONObject>()
     private var criticalDropped=0L
-    private val periodicKinds=setOf("sample","capture_pcm","capture_sessions")
+    private val periodicKinds=setOf("sample","capture_pcm","capture_sessions","head_tracking_timing")
     private var sampler: ScheduledFuture<*>?=null
     private var wallStart=0L
     private var monoStart=0L
@@ -69,7 +69,8 @@ internal object MusicDiagnostics {
         "outputStreamState","outputReused","outputStateAtReuse","outputOpenResult","outputStartResult",
         "outputStreamGeneration","outputErrorBeforeClose","outputErrorAfterClose","outputErrorCount",
         "outputLifetimeCallbacks","outputLastCallbackAgeMs","outputEngineRunning","outputServing","outputWorkerOn",
-        "inputQueueLimitFrames","outputRenderTargetFrames","offerRejectCode","outputStateBeforeClose","outputCallbacksAtOpen"
+        "inputQueueLimitFrames","outputRenderTargetFrames","offerRejectCode","outputStateBeforeClose","outputCallbacksAtOpen",
+        "headTrackingAudioProfile","aaudioLowLatencyGranted","androidBurstFrames","androidCallbackRequestFrames"
     )
 
     fun source(format: String, rate: Int, pcm: String) {
@@ -94,6 +95,11 @@ internal object MusicDiagnostics {
         val snapshot=JSONObject()
         for(i in keys.indices) snapshot.put(keys[i],nums.getOrElse(i){-1})
         snapshot.put("nativeTelemetryFields",nums.size)
+        if(nums.getOrElse(0){0}>0) {
+            val hz=nums[0].toDouble()
+            snapshot.put("postDspQueueMs",nums[8]*1000/hz)
+                .put("androidBufferCapacityEstimateMs",nums[6]*1000/hz)
+        }
         snapshot.put("appVersion",BuildConfig.VERSION_NAME).put("appVersionCode",BuildConfig.VERSION_CODE)
         snapshot.put("targetApp",targetApp).put("targetMode",targetMode)
         snapshot.put("deviceManufacturer",android.os.Build.MANUFACTURER)

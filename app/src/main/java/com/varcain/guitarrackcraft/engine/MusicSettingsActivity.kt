@@ -232,6 +232,7 @@ class MusicSettingsActivity : Activity() {
 
     private fun stabilityPage() {
         label("Changes apply the next time a file or capture session opens.")
+        label("Head Tracking (experimental): reduce already-rendered audio, request low-latency AAudio. Try wired/USB headphones first. If sound cuts out, return to Balanced and reopen playback. No sample-rate conversion or VST block change.")
         for(live in listOf(false,true)) {
             label(if(live) "System Audio · live" else "Audio File")
             val modes=MusicControls.Mode.entries
@@ -250,7 +251,7 @@ class MusicSettingsActivity : Activity() {
                 MusicControls.save(this,live,modes[choice.selectedItemPosition],
                     times[prefetch.selectedItemPosition],MusicControls.sizeOptions[frames.selectedItemPosition])
                 val saved=MusicControls.buffer(this,live)
-                report("${saved.mode.label} · ${saved.millis} ms prefetch · ${saved.frames} output frames requested")
+                report(if(saved.mode==MusicControls.Mode.HEAD_TRACKING) "${saved.mode.label} · hardware burst buffer · reopen playback" else "${saved.mode.label} · ${saved.millis} ms prefetch · ${saved.frames} output frames requested")
             }
         }
     }

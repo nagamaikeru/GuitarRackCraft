@@ -9,7 +9,7 @@ internal object MusicControls {
     data class Gains(val input: Float=0f,val output: Float=0f)
     val gains=MutableStateFlow(Gains())
     enum class Mode(val label: String) {
-        LOW("Low Latency"), BALANCED("Balanced"), HIGH("High Stability"), CUSTOM("Custom")
+        LOW("Low Latency"), BALANCED("Balanced"), HIGH("High Stability"), CUSTOM("Custom"), HEAD_TRACKING("Head Tracking (experimental)")
     }
     data class Buffer(val mode: Mode,val millis: Int,val frames: Int)
     private fun prefs(ctx: Context)=ctx.getSharedPreferences("music",0)
@@ -46,6 +46,8 @@ internal object MusicControls {
             Mode.BALANCED -> Buffer(mode,if(live) 60 else 100,2048)
             Mode.HIGH -> Buffer(mode,if(live) 150 else 500,if(live) 4096 else 8192)
             Mode.CUSTOM -> custom(ctx,live)
+            // 512 is reserved for this explicit profile, not a VST block-size change.
+            Mode.HEAD_TRACKING -> Buffer(mode,20,512)
         }
     }
     fun save(ctx: Context,live: Boolean,mode: Mode,customMs: Int,customFrames: Int) {

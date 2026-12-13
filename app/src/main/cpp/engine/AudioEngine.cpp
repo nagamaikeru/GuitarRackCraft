@@ -35,7 +35,7 @@ bool AudioEngine::start(float rate, int32_t, int32_t device, int32_t buffer) {
 
 bool AudioEngine::openAt(int rate, int device) {
     reusedOutput_=0; stateAtReuse_=-1;
-    if (isRunning_ && chainRate_==rate && sampleRate_==rate && outputDeviceId_==device &&
+    if (!headTrackingProfile_ && !openedHeadTrackingProfile_ && isRunning_ && chainRate_==rate && sampleRate_==rate && outputDeviceId_==device &&
         androidCapacity_>=outputBufferRequest_ && outputStream_ &&
         (!device || outputStream_->getDeviceId()==device)) {
         reusedOutput_=1;
@@ -95,6 +95,7 @@ bool AudioEngine::beginMusic(int64_t token, int rate, int64_t startFrame, double
     if (!HeadphoneEq::valid(eqSpec_, rate)) { error_=4; return false; }
     quiesce();
     loaded_=false; playing_=false;
+    headTrackingProfile_ = outputFrames == 512; // reserved explicit profile; old presets unchanged
     outputBufferRequest_=std::clamp(outputFrames, 1024, 8192);
     prefetchMs=std::clamp(prefetchMs, 20, live ? 250 : 1000);
     primeTarget_=static_cast<uint32_t>(int64_t(rate)*prefetchMs/1000);
@@ -103,6 +104,19 @@ bool AudioEngine::beginMusic(int64_t token, int rate, int64_t startFrame, double
         live ? static_cast<uint32_t>(int64_t(rate)*std::max(prefetchMs/2,25)/1000) : primeTarget_+8192));
     warmupFrames_=primeTarget_;
     if (!openAt(rate, device)) return false;
+    if (headTrackingProfile_) {
+        // Only post-DSP PCM determines how long the old head pose remains audible.
+        // Maintain at most two blocks ahead on ordinary low-latency endpoints;
+        // keep a conservative margin on a non-fast or large-burst endpoint.
+        const uint32_t burst = std::max(1, actualBurst_.load());
+        const uint32_t quantum = actualLowLatency_ ? burst : std::max<uint32_t>(burst,512);
+        primeTarget_ = std::max<uint32_t>(512, quantum);
+        renderTarget_ = std::max<uint32_t>(1024, 2*quantum);
+        if (!actualLowLatency_) renderTarget_ = std::max<uint32_t>(2048,renderTarget_);
+        warmupFrames_=primeTarget_;
+        // Preserve producer-side buffering. It contains unrotated PCM.
+        if (!live) sourceLimit_=std::max<uint32_t>(sourceLimit_,8192);
+    }
     token_=token;
     offerReject_=0;
     inputQueue_.clear(); outputQueue_.clear();
@@ -174,7 +188,8 @@ void AudioEngine::render() {
         const uint32_t n=std::min(kMusicBlock,sourceAvailable);
         if (!n && end) { renderedEnd_=true; break; }
         if (routeMuted_ || !n ||
-            (n<kMusicBlock && !end) || outputQueue_.available()>=renderTarget_) {
+            (n<kMusicBlock && !end) || outputQueue_.available()>=renderTarget_ ||
+            (headTrackingProfile_ && outputQueue_.available()+n>renderTarget_)) {
             std::this_thread::sleep_for(playing_ ? 1ms : 5ms); continue;
         }
         auto t=std::chrono::steady_clock::now();
@@ -350,15 +365,36 @@ void AudioEngine::onErrorAfterClose(oboe::AudioStream* s,oboe::Result error) {
 }
 
 bool AudioEngine::createAudioStreams(float rate) {
-    oboe::AudioStreamBuilder b;
-    b.setDirection(oboe::Direction::Output)->setAudioApi(oboe::AudioApi::AAudio)
-     ->setPerformanceMode(oboe::PerformanceMode::None)->setSharingMode(oboe::SharingMode::Shared)
-     ->setFormat(oboe::AudioFormat::Float)->setChannelCount(2)->setSampleRate(static_cast<int32_t>(rate))
-     ->setUsage(oboe::Usage::Media)->setBufferCapacityInFrames(outputBufferRequest_)->setFramesPerCallback(requestedBufferFrames_)->setCallback(this);
-    if (outputDeviceId_) b.setDeviceId(outputDeviceId_);
-    auto result=b.openStream(outputStream_);
-    lastOpenResult_=static_cast<int>(result);
-    if (result!=oboe::Result::OK || !outputStream_) return false;
+    // Request a fast shared endpoint first. Exclusive can conflict with
+    // the existing capture/output route; do not change that routing policy.
+    auto open = [&](bool fast) {
+        oboe::AudioStreamBuilder b;
+        b.setDirection(oboe::Direction::Output)->setAudioApi(oboe::AudioApi::AAudio)
+         ->setPerformanceMode(fast ? oboe::PerformanceMode::LowLatency : oboe::PerformanceMode::None)
+         ->setSharingMode(oboe::SharingMode::Shared)
+         ->setFormat(oboe::AudioFormat::Float)->setChannelCount(2)->setSampleRate(static_cast<int32_t>(rate))
+         ->setUsage(oboe::Usage::Media)->setCallback(this);
+        if (!fast) b.setBufferCapacityInFrames(outputBufferRequest_)->setFramesPerCallback(
+            headTrackingProfile_ ? 512 : requestedBufferFrames_);
+        if (outputDeviceId_) b.setDeviceId(outputDeviceId_);
+        auto result=b.openStream(outputStream_);
+        lastOpenResult_=static_cast<int>(result);
+        if (result!=oboe::Result::OK || !outputStream_) { closeStreams(); return false; }
+        if (outputStream_->getSampleRate()!=rate || outputStream_->getChannelCount()!=2 ||
+            outputStream_->getFormat()!=oboe::AudioFormat::Float ||
+            (outputDeviceId_ && outputStream_->getDeviceId()!=outputDeviceId_)) {
+            closeStreams(); return false;
+        }
+        if (fast && outputStream_->getPerformanceMode()!=oboe::PerformanceMode::LowLatency) {
+            closeStreams(); return false;
+        }
+        return true;
+    };
+    const bool fast = headTrackingProfile_ && open(true);
+    if (!fast && !open(false)) return false;
+    openedHeadTrackingProfile_=headTrackingProfile_;
+    actualLowLatency_=fast ? 1 : 0;
+    actualBurst_=outputStream_->getFramesPerBurst();
     streamGeneration_.fetch_add(1,std::memory_order_relaxed);
     callbacksAtOpen_=lifetimeCallbacks_.load(std::memory_order_relaxed);
     const auto& s=outputStream_;
@@ -367,8 +403,8 @@ bool AudioEngine::createAudioStreams(float rate) {
         LOGE("requested %.0f Hz device %d, opened %d Hz device %d",rate,outputDeviceId_,s->getSampleRate(),s->getDeviceId());
         closeStreams(); return false;
     }
-    callbackFrameCount_=requestedBufferFrames_;
-    s->setBufferSizeInFrames(outputBufferRequest_);
+    callbackFrameCount_=fast ? std::max(1,s->getFramesPerBurst()) : headTrackingProfile_ ? 512 : requestedBufferFrames_;
+    s->setBufferSizeInFrames(fast ? std::max(1,s->getFramesPerBurst())*2 : outputBufferRequest_);
     streamRate_=s->getSampleRate();
     hardwareRate_=hardwareRate(*s,0);
     androidCapacity_=s->getBufferCapacityInFrames();
@@ -381,6 +417,7 @@ bool AudioEngine::createAudioStreams(float rate) {
 
 void AudioEngine::closeStreams() {
     endpoint_=nullptr; isRunning_=false; streamRate_=0; hardwareRate_=0; androidCapacity_=0; androidBuffer_=0;
+    actualLowLatency_=0; actualBurst_=0; openedHeadTrackingProfile_=false;
     if (outputStream_) {
         stateBeforeClose_=static_cast<int>(outputStream_->getState());
         outputStream_->stop(); outputStream_->close(); outputStream_.reset();
@@ -459,7 +496,8 @@ std::array<int64_t,AudioEngine::kDiagnosticFields> AudioEngine::diagnostics() co
         static_cast<int64_t>(streamGeneration_.load()), lastErrorBefore_, lastErrorAfter_,
         static_cast<int64_t>(streamErrors_.load()), static_cast<int64_t>(lifetimeCallbacks_.load()), callbackAge,
         isRunning_.load(), serving_.load(), workerOn_.load(), sourceLimit, renderTarget, offerReject_,
-        stateBeforeClose_, static_cast<int64_t>(callbacksAtOpen_.load())
+        stateBeforeClose_, static_cast<int64_t>(callbacksAtOpen_.load()),
+        lock ? static_cast<int64_t>(headTrackingProfile_) : -1, actualLowLatency_, actualBurst_, callbackFrameCount_
     };
 }
 void AudioEngine::resetDiagnostics() {

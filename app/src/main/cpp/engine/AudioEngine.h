@@ -169,7 +169,7 @@ public:
     uint32_t sourceBuffered() const { return inputQueue_.available(); }
     uint64_t starvations() const { return telemetry_.starved.load(); }
     void setMusicGains(float inputDb, float outputDb);
-    static constexpr size_t kDiagnosticFields = 65;
+    static constexpr size_t kDiagnosticFields = 69;
     std::array<int64_t,kDiagnosticFields> diagnostics() const;
     void resetDiagnostics();
     void noteCaptureOverrun() { telemetry_.overrun.fetch_add(1, std::memory_order_relaxed); }
@@ -201,6 +201,8 @@ private:
     uint32_t sourceLimit_ = 32768;
     uint32_t primeTarget_ = 2048, renderTarget_ = 8192;
     int outputBufferRequest_ = 2048;
+    bool headTrackingProfile_ = false, openedHeadTrackingProfile_ = false;
+    std::atomic<int> actualLowLatency_{0}, actualBurst_{0};
     std::atomic<int> streamRate_{0}, hardwareRate_{0}, androidCapacity_{0}, androidBuffer_{0}, vstRate_{0};
     std::atomic<uint32_t> warmupFrames_{2048};
     std::atomic<float> inputGain_{1}, outputGain_{1};

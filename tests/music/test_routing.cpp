@@ -94,6 +94,22 @@ int main() {
     auto failure=e.diagnostics();
     assert(failure[52]==static_cast<int>(oboe::Result::Error) && failure[53]==failure[52]);
     assert(failure[54]>0 && failure[57]==0);
+    // Explicit head-tracking profile: bound post-DSP queue; preserve exact rate and 512 VST block.
+    assert(e.beginMusic(22,48000,0,1,7,20,512));
+    auto fast=e.diagnostics();
+    assert(fast[65]==1 && fast[66]==1 && fast[67]==192 && fast[6]==384);
+    assert(fast[61]==1024 && fast[4]==512);
+    std::vector<float> many(8192,0.1f);
+    assert(e.offerMusic(22,many.data(),4096)==4096);
+    for(int i=0;e.buffered()<1024 && i<2000;i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    assert(e.buffered()==1024);
+    oboe::mockFastGranted=false;
+    assert(e.beginMusic(23,48000,0,1,7,20,512));
+    auto fallback=e.diagnostics();
+    assert(fallback[65]==1 && fallback[66]==0 && fallback[61]==2048);
+    assert(e.beginMusic(24,48000,0,1,7,60,2048));
+    auto balanced=e.diagnostics();
+    assert(balanced[65]==0 && balanced[61]==4928 && balanced[6]==2048);
     oboe::forcedRate=48000;
     assert(!e.beginMusic(9,44100,0,1,7)); assert(e.error()==2);
     e.stop();

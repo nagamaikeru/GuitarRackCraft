@@ -29,6 +29,13 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicBoolean
+import com.varcain.guitarrackcraft.engine.MusicDiagnostics
+import android.hardware.camera2.CameraCharacteristics
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 
 /** Explicit foreground-only camera tracking. No pictures stored or uploaded. */
 class HeadTrackingActivity : ComponentActivity() {
@@ -55,16 +62,52 @@ class HeadTrackingActivity : ComponentActivity() {
     private var detector: com.google.mlkit.vision.face.FaceDetector? = null
     private var session: Sender? = null
     private var testSender: Sender? = null
-    private var generation = 0L
+    @Volatile private var generation = 0L
     private var requested = false
-    private var zero: HeadAngles? = null
-    private var raw: HeadAngles? = null
-    private var last: HeadAngles? = null
-    private var lastFaceId: Int? = null
-    private var lastSeen = 0L
-    private var lastLog = 0L
-    private var frames = 0
-    private var startedAt = 0L
+    private data class Config(val smoothing: Int=20,val yaw:Boolean=false,val pitch:Boolean=false,val roll:Boolean=false)
+    private val config=AtomicReference(Config())
+    private val centerRequest=AtomicLong()
+    private class TrackingState(val token:Long,val startedAt:Long=SystemClock.elapsedRealtime()) {
+        var zero:HeadAngles?=null
+        var last:HeadAngles?=null
+        var lastFaceId:Int?=null
+        var lastSeen=0L
+        var centerVersion=-1L
+        var frames=0
+        var lastLog=0L
+        @Volatile var sensorRealtime=false
+    }
+    private data class UiPose(val token:Long,val raw:HeadAngles?,val out:HeadAngles?,
+        val text:String,val time:Long)
+    private val pendingUi=AtomicReference<UiPose?>(null)
+    private val uiPosted=AtomicBoolean(false)
+    private var lastUiText=0L
+    private companion object {
+        // Process-lifetime single worker also receives completion callbacks after a camera is closed,
+        // so every in-flight ImageProxy can still be released. No camera kept alive on stop.
+        val cameraWorker=Executors.newSingleThreadExecutor { r -> Thread(r,"GRC head analysis") }
+    }
+    private fun refreshConfig() {
+        if (::invertYaw.isInitialized && ::invertPitch.isInitialized && ::invertRoll.isInitialized && ::smoothing.isInitialized)
+            config.set(Config(smoothing.progress,invertYaw.isChecked,invertPitch.isChecked,invertRoll.isChecked))
+    }
+    private fun publishUi(p:UiPose) {
+        pendingUi.set(p)
+        if(uiPosted.compareAndSet(false,true)) main.execute { drainUi() }
+    }
+    private fun drainUi() {
+        val p=pendingUi.getAndSet(null)
+        if(p!=null && p.token==generation && !isDestroyed) {
+            if(p.out!=null && p.raw!=null) poseView.update(p.raw,p.out) else poseView.hold("Face lost - holding")
+            if(p.time-lastUiText>=100 || p.out==null) {
+                lastUiText=p.time
+                if(p.out!=null) values.text=String.format(Locale.US,"Yaw %.1f°   Pitch %.1f°   Roll %.1f°",p.out.yaw,p.out.pitch,p.out.roll)
+                state.text=p.text
+            }
+        }
+        uiPosted.set(false)
+        if(pendingUi.get()!=null && uiPosted.compareAndSet(false,true)) main.execute { drainUi() }
+    }
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted && requested && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) begin()
         else { requested = false; controls(); state.text = if (granted) "Tap Start when ready." else "Camera permission denied." }
@@ -91,7 +134,7 @@ class HeadTrackingActivity : ComponentActivity() {
         }
         fun check(s: String, key: String) = CheckBox(this).apply {
             text = s; isChecked = prefs.getBoolean(key, false)
-            setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(key, checked).apply() }
+            setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(key, checked).apply(); refreshConfig() }
             root.addView(this)
         }
         label("Camera tracking (experimental). Start music first, then return here. Keep this screen visible. Camera frames are processed on the device. Tracking stops when you leave.")
@@ -114,7 +157,7 @@ class HeadTrackingActivity : ComponentActivity() {
         root.addView(showCamera)
         poseView = HeadPoseView(this)
         root.addView(poseView, LinearLayout.LayoutParams(-1, (180 * resources.displayMetrics.density).toInt()))
-        label("Left: filtered camera angles before inversion. Right: OSC output after inversion. Front view: +yaw nose right, +pitch nose up, +roll counterclockwise.")
+        label("Rear view: queued OSC angles after inversion. Display interpolation is separate from OSC. For lower audio delay select Head Tracking in Music input & headphone EQ > Stability, then reopen playback.")
         state = label("Stopped")
         values = label("Yaw 0.0°   Pitch 0.0°   Roll 0.0°")
         start = button("Start camera tracking") {
@@ -126,9 +169,8 @@ class HeadTrackingActivity : ComponentActivity() {
         }
         stop = button("Stop tracking") { end("Stopped") }
         recenter = button("Recenter / look straight") {
-            zero = raw; last = null
-            // Update the model only when a new pose is queued for OSC.
-            state.text = if (raw == null) "Recenter on next valid face." else "Centered."
+            centerRequest.incrementAndGet()
+            state.text = "Recenter on next valid face."
         }
         test = button("OSC test (Yaw +45°)") {
             try {
@@ -153,6 +195,7 @@ class HeadTrackingActivity : ComponentActivity() {
                 override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
                     smoothLabel.text = "Smoothing: $value%"
                     if (fromUser) prefs.edit().putInt("smoothing",value).apply()
+                    refreshConfig()
                 }
             })
         }
@@ -160,6 +203,7 @@ class HeadTrackingActivity : ComponentActivity() {
         invertYaw = check("Invert yaw", "yaw")
         invertPitch = check("Invert pitch", "pitch")
         invertRoll = check("Invert roll", "roll")
+        refreshConfig()
         button("Back to rack") { finish() }
         setContentView(ScrollView(this).apply { addView(root) })
         controls()
@@ -182,6 +226,7 @@ class HeadTrackingActivity : ComponentActivity() {
         return address to p
     }
 
+    @androidx.annotation.OptIn(markerClass = [ExperimentalCamera2Interop::class])
     private fun begin() {
         if (!requested || session != null) return
         try {
@@ -192,8 +237,9 @@ class HeadTrackingActivity : ComponentActivity() {
                 main.execute { if (generation == token && session != null) end(message) }
             }
             session = sender
-            zero = null; raw = null; last = null; lastFaceId = null; lastSeen = 0L
-            frames = 0; startedAt = SystemClock.elapsedRealtime(); lastLog = 0
+            val tracking=TrackingState(token)
+            lastUiText=0
+            MusicDiagnostics.event("head_tracking_state","started")
             poseView.reset()
             values.text = "Yaw 0.0°   Pitch 0.0°   Roll 0.0°"
             state.text = "Opening front camera..."
@@ -214,8 +260,11 @@ class HeadTrackingActivity : ComponentActivity() {
                         .setTargetResolution(Size(640,480))
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
                     preview = pv; analysis = an
-                    an.setAnalyzer(main) { image -> analyze(image,d,token,sender) }
-                    cp.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA,pv,an)
+                    an.setAnalyzer(cameraWorker) { image -> analyze(image,d,tracking,sender) }
+                    val camera=cp.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA,pv,an)
+                    tracking.sensorRealtime=runCatching { Camera2CameraInfo.from(camera.cameraInfo)
+                        .getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                        CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME }.getOrDefault(false)
                     state.text = "Look straight at the camera to center."
                     Log.i("GRC-HeadTracking","Started foreground camera; OSC target port=$p")
                 } catch(e: Exception) { end("Camera start failed: ${e.message}") }
@@ -225,54 +274,62 @@ class HeadTrackingActivity : ComponentActivity() {
 
     @androidx.camera.core.ExperimentalGetImage
     private fun analyze(image: ImageProxy, d: com.google.mlkit.vision.face.FaceDetector,
-                        token: Long, sender: Sender) {
-        if (generation != token || session !== sender) { image.close(); return }
+                        t: TrackingState, sender: Sender) {
+        if (generation != t.token) { image.close(); return }
         val media = image.image
         if (media == null) { image.close(); return }
-        val captured = SystemClock.elapsedRealtime()
+        val arrival=SystemClock.elapsedRealtimeNanos()
+        val sensor=if(t.sensorRealtime && image.imageInfo.timestamp in 1..arrival) image.imageInfo.timestamp else -1L
+        fun fail(message:String) { main.execute { if(generation==t.token) end(message) } }
         try {
-            val input = InputImage.fromMediaImage(media,image.imageInfo.rotationDegrees)
-            d.process(input).addOnCompleteListener(main) { result ->
+            val input=InputImage.fromMediaImage(media,image.imageInfo.rotationDegrees)
+            d.process(input).addOnCompleteListener(cameraWorker) { result ->
                 try {
-                    if (generation != token || session !== sender) return@addOnCompleteListener
-                    if (!result.isSuccessful) { end("Face detector failed: ${result.exception?.message}"); return@addOnCompleteListener }
-                    val faces = result.result.orEmpty()
-                    val now = SystemClock.elapsedRealtime()
-                    // Do not silently switch to a different person's head.
-                    val face = if (lastFaceId != null) faces.firstOrNull { it.trackingId == lastFaceId }
-                               else faces.singleOrNull()
-                    if (face == null) {
-                        raw = null; last = null
-                        if (now-lastSeen > 1000) lastFaceId = null
-                        poseView.hold("Face lost - holding")
-                        state.text = "Face lost or multiple faces. Holding last angle; no OSC sent."
+                    if(generation!=t.token) return@addOnCompleteListener
+                    if(!result.isSuccessful) { fail("Face detector failed"); return@addOnCompleteListener }
+                    val faces=result.result.orEmpty()
+                    val nowNs=SystemClock.elapsedRealtimeNanos()
+                    val now=nowNs/1000000
+                    val face=if(t.lastFaceId!=null) faces.firstOrNull { it.trackingId==t.lastFaceId } else faces.singleOrNull()
+                    if(face==null) {
+                        t.last=null
+                        if(now-t.lastSeen>1000) t.lastFaceId=null
+                        publishUi(UiPose(t.token,null,null,"Face lost or multiple faces. Holding last angle.",now))
                         return@addOnCompleteListener
                     }
-                    val a = HeadAngles(face.headEulerAngleY, face.headEulerAngleX, face.headEulerAngleZ)
-                    if (!a.finite()) return@addOnCompleteListener
-                    lastFaceId = face.trackingId
-                    lastSeen = now; raw = a
-                    if (zero == null) zero = a
-                    val rel = HeadOsc.relative(a,zero!!)
-                    val filtered = last?.let { HeadOsc.smooth(it,rel,1f-smoothing.progress/100f) } ?: rel
-                    last = filtered
-                    val out = HeadOsc.invert(filtered,invertYaw.isChecked,invertPitch.isChecked,invertRoll.isChecked)
-                    sender.send(out)
-                    poseView.update(filtered, out)
-                    frames++
-                    val fps = frames * 1000.0 / (now-startedAt).coerceAtLeast(1)
-                    val ms = now-captured
-                    values.text = String.format(Locale.US,"Yaw %.1f°   Pitch %.1f°   Roll %.1f°",out.yaw,out.pitch,out.roll)
-                    state.text = String.format(Locale.US,"Tracking %.1f fps | analysis %d ms | OSC sent %d",fps,ms,sender.sent.get())
-                    if (now-lastLog >= 5000) {
-                        lastLog = now
-                        Log.i("GRC-HeadTracking","frames=$frames sent=${sender.sent.get()} analysisMs=$ms fps=$fps")
+                    val a=HeadAngles(face.headEulerAngleY,face.headEulerAngleX,face.headEulerAngleZ)
+                    if(!a.finite()) return@addOnCompleteListener
+                    t.lastFaceId=face.trackingId; t.lastSeen=now
+                    val center=centerRequest.get()
+                    if(t.zero==null || center!=t.centerVersion) { t.zero=a; t.last=null; t.centerVersion=center }
+                    val cfg=config.get()
+                    val rel=HeadOsc.relative(a,t.zero!!)
+                    val filtered=t.last?.let { HeadOsc.smooth(it,rel,1f-cfg.smoothing/100f) } ?: rel
+                    t.last=filtered
+                    val out=HeadOsc.invert(filtered,cfg.yaw,cfg.pitch,cfg.roll)
+                    if(generation!=t.token) return@addOnCompleteListener
+                    // Queue OSC before touching UI. Sender independently measures actual UDP send.
+                    sender.send(out,sensor,arrival,nowNs)
+                    t.frames++
+                    val fps=t.frames*1000.0/(now-t.startedAt).coerceAtLeast(1)
+                    val ms=(nowNs-arrival)/1000000
+                    val send=sender.lastTiming.get()
+                    val cameraMs=if(sensor>0) (arrival-sensor)/1000000 else -1
+                    val timing="fps=%.1f cameraToAnalysisMs=%d analysisMs=%d lastOscWaitMs=%d lastSensorToOscMs=%d lastArrivalToOscMs=%d sent=%d".format(Locale.US,
+                        fps,cameraMs,ms,send.queueMs,send.sensorMs,send.arrivalMs,sender.sent.get())
+                    publishUi(UiPose(t.token,filtered,out,
+                        String.format(Locale.US,"Tracking %.1f fps | analysis %d ms | camera→OSC %s | sent %d",fps,ms,
+                        if(send.sensorMs>=0) "${send.sensorMs} ms" else "unavailable",sender.sent.get()),now))
+                    if(now-t.lastLog>=1000) {
+                        t.lastLog=now
+                        MusicDiagnostics.event("head_tracking_timing",timing)
+                        Log.i("GRC-HeadTracking",timing)
                     }
                 } finally { image.close() }
             }
-        } catch(e: Exception) {
+        } catch(e:Exception) {
             image.close()
-            if (generation == token) end("Camera analysis failed: ${e.message}")
+            if(generation==t.token) fail("Camera analysis failed")
         }
     }
 
@@ -287,7 +344,8 @@ class HeadTrackingActivity : ComponentActivity() {
         preview = null; analysis = null; provider = null
         detector?.close(); detector = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        raw = null; zero = null; last = null; lastFaceId = null
+        pendingUi.set(null)
+        MusicDiagnostics.event("head_tracking_state","stopped")
         poseView.hold("Stopped - last pose")
         state.text = message
         Log.i("GRC-HeadTracking",message)
@@ -307,7 +365,9 @@ class HeadTrackingActivity : ComponentActivity() {
         private var socket: DatagramSocket? = null
         private var closed = false
         val sent = AtomicLong()
-        fun send(a: HeadAngles) {
+        data class Timing(val queueMs:Long=-1,val sensorMs:Long=-1,val arrivalMs:Long=-1)
+        val lastTiming=AtomicReference(Timing())
+        fun send(a: HeadAngles, sensor:Long=-1, arrival:Long=-1, ready:Long=SystemClock.elapsedRealtimeNanos()) {
             val bytes = HeadOsc.packet(a)
             executor.execute {
                 try {
@@ -315,6 +375,9 @@ class HeadTrackingActivity : ComponentActivity() {
                         if (closed) return@execute
                         val s = socket ?: DatagramSocket().also { socket = it }
                         s.send(DatagramPacket(bytes,bytes.size,address,port))
+                        val done=SystemClock.elapsedRealtimeNanos()
+                        lastTiming.set(Timing((done-ready)/1000000,if(sensor>0) (done-sensor)/1000000 else -1,
+                            if(arrival>0) (done-arrival)/1000000 else -1))
                         sent.incrementAndGet()
                     }
                 } catch(e: Exception) { error("OSC send failed: ${e.message}") }

@@ -7,12 +7,15 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.view.View
+import android.os.SystemClock
+import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /** Original procedural low-poly head; no external assets or rendering engine.
- * Displays pre-invert and queued OSC angles, not a receiver acknowledgement.
+ * Displays queued OSC angles from behind, not a receiver acknowledgement.
  */
 internal class HeadPoseView(context: Context) : View(context) {
     private data class V(val x: Float,val y: Float,val z: Float)
@@ -25,7 +28,8 @@ internal class HeadPoseView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val path = Path()
     private val density = resources.displayMetrics.density
-    private var before = HeadAngles.ZERO
+    private var displayed = HeadAngles.ZERO
+    private var lastDrawNs = 0L
     private var output = HeadAngles.ZERO
     private var status = "Ready"
     private var testOnly = false
@@ -35,20 +39,14 @@ internal class HeadPoseView(context: Context) : View(context) {
     init {
         val skin = Color.rgb(171,199,211)
         val ear = Color.rgb(153,181,195)
-        ellipsoid(0f,-0.72f,-0.12f,0.28f,0.43f,0.29f,10,6,ear)
-        ellipsoid(0f,-0.17f,0.06f,0.57f,0.64f,0.53f,16,10,skin)
-        ellipsoid(0f,0.18f,-0.08f,0.62f,0.76f,0.56f,16,10,skin)
-        ellipsoid(-0.61f,-0.03f,-0.02f,0.13f,0.23f,0.16f,8,6,ear)
-        ellipsoid(0.61f,-0.03f,-0.02f,0.13f,0.23f,0.16f,8,6,ear)
-        // Nose and eye sockets point along +Z and make rotation obvious.
-        ellipsoid(0f,-0.04f,0.55f,0.12f,0.18f,0.22f,8,6,skin)
-        for (side in intArrayOf(-1,1)) {
-            val x = side*0.24f
-            ellipsoid(x,0.17f,0.455f,0.17f,0.082f,0.045f,10,6,Color.rgb(54,76,92))
-            ellipsoid(x,0.17f,0.49f,0.112f,0.048f,0.025f,8,6,Color.rgb(235,242,246))
-            ellipsoid(x,0.17f,0.513f,0.042f,0.043f,0.017f,8,6,Color.rgb(28,51,69))
-        }
-        ellipsoid(0f,-0.34f,0.565f,0.16f,0.037f,0.029f,10,6,Color.rgb(88,107,125))
+        // 240 quads total vs the former two dense heads; rear silhouette,
+        // ears and nape are intentionally asymmetric in depth.
+        ellipsoid(0f,-0.72f,-0.12f,0.27f,0.42f,0.28f,8,4,ear)
+        ellipsoid(0f,0.07f,-0.04f,0.59f,0.85f,0.65f,16,8,skin)
+        ellipsoid(-0.60f,-0.04f,0.04f,0.12f,0.22f,0.15f,8,4,ear)
+        ellipsoid(0.60f,-0.04f,0.04f,0.12f,0.22f,0.15f,8,4,ear)
+        // Small nose becomes visible only at large turns.
+        ellipsoid(0f,-0.05f,0.55f,0.11f,0.17f,0.19f,8,4,skin)
         transformed = FloatArray(vertices.size*3)
         contentDescription = "Head pose visualization. Ready."
     }
@@ -72,17 +70,17 @@ internal class HeadPoseView(context: Context) : View(context) {
     }
 
     fun reset() {
-        before = HeadAngles.ZERO; output = HeadAngles.ZERO
+        displayed = HeadAngles.ZERO; output = HeadAngles.ZERO; lastDrawNs = 0L
         status = "Acquiring face"; hasPose = false; testOnly = false
         refresh()
     }
     fun update(filtered: HeadAngles, queued: HeadAngles) {
-        before = filtered; output = queued
+        output = queued
         status = "Tracking"; hasPose = true; testOnly = false
         refresh()
     }
     fun showTest(queued: HeadAngles) {
-        before = HeadAngles.ZERO; output = queued
+        displayed = queued; output = queued; lastDrawNs = 0L
         status = "OSC test"; hasPose = true; testOnly = true
         refresh()
     }
@@ -93,7 +91,7 @@ internal class HeadPoseView(context: Context) : View(context) {
     private fun refresh() {
         // Avoid per-frame accessibility announcements; the numeric TextView
         // next to this panel exposes the current OSC angles.
-        contentDescription = "Head pose. Filtered camera and queued OSC output. " + status
+        // Only redraw; do not emit per-frame accessibility text changes.
         postInvalidateOnAnimation()
     }
 
@@ -104,16 +102,19 @@ internal class HeadPoseView(context: Context) : View(context) {
         paint.style=Paint.Style.FILL
         paint.color=Color.rgb(20,29,40)
         canvas.drawRoundRect(0f,0f,w,h,10*density,10*density,paint)
-        paint.color=Color.rgb(62,81,98)
-        canvas.drawRect(w/2-0.5f,8*density,w/2+0.5f,h-8*density,paint)
-        val scale=minOf(w*0.22f,h*0.30f)
-        val cy=h*0.52f
-        if (!testOnly) drawModel(canvas,w*0.25f,cy,scale,before)
-        drawModel(canvas,w*0.75f,cy,scale,output)
-        text(canvas,"Camera (filtered)",w*0.25f,17*density,12*density,Color.WHITE)
-        text(canvas,"OSC output",w*0.75f,17*density,12*density,Color.WHITE)
-        text(canvas,if(testOnly) "No camera pose" else angles(before),w*0.25f,h-8*density,10*density,Color.LTGRAY)
-        text(canvas,angles(output),w*0.75f,h-8*density,10*density,Color.LTGRAY)
+        // Short display-only exponential interpolation at display vsync.
+        // OSC is already sent and never waits for the model.
+        val now=SystemClock.elapsedRealtimeNanos()
+        val dt=if(lastDrawNs==0L) 16.7 else ((now-lastDrawNs)/1e6).coerceIn(0.0,50.0)
+        lastDrawNs=now
+        val alpha=(1.0-exp(-dt/9.0)).toFloat()
+        displayed=HeadOsc.smooth(displayed,output,alpha)
+        val remaining=maxOf(abs(HeadOsc.difference(output.yaw,displayed.yaw)),
+            abs(HeadOsc.difference(output.pitch,displayed.pitch)),abs(HeadOsc.difference(output.roll,displayed.roll)))
+        if(remaining<0.15f) displayed=output else postInvalidateOnAnimation()
+        drawModel(canvas,w*0.5f,h*0.53f,minOf(w*0.34f,h*0.35f),displayed)
+        text(canvas,"OSC output · rear view",w*0.5f,17*density,12*density,Color.WHITE)
+        text(canvas,angles(output),w*0.5f,h-8*density,11*density,Color.LTGRAY)
         val statusColor=if(status=="Tracking") Color.rgb(112,225,184) else Color.rgb(240,194,119)
         text(canvas,status,w/2,32*density,10*density,statusColor)
     }
@@ -131,7 +132,10 @@ internal class HeadPoseView(context: Context) : View(context) {
         val r=HeadPoseRotation(a)
         for(i in vertices.indices) {
             val v=vertices[i]
+            // Rear observer: rotate the whole world 180 degrees about Y.
             r.transform(v.x,v.y,v.z,transformed,i*3)
+            transformed[i*3] = -transformed[i*3]
+            transformed[i*3+2] = -transformed[i*3+2]
         }
         visible.clear()
         for(f in faces) {
