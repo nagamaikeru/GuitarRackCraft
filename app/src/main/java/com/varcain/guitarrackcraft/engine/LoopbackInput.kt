@@ -27,6 +27,8 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
         .processNameSuffix("music_exclusive_v5").daemon(false).version(5)
     @Volatile private var token=0L
     @Volatile private var ready=false
+    @Volatile private var firstPcmMs=-1L
+    @Volatile private var startupQueueOverrun=false
     @Volatile private var bound=false
     @Volatile private var worker: Thread?=null
     @Volatile private var service: IMusicLoopback?=null
@@ -44,11 +46,22 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
         }
         override fun pcm(block: ByteArray): Boolean {
             if(!active.get() || !ready || !routeAvailable || !LoopbackProtocol.blockValid(block.size,f.frameBytes)) return false
+            val now=SystemClock.elapsedRealtime()
+            if(firstPcmMs<0L) firstPcmMs=now
             val accepted=queue.offer(block)
-            if(!accepted) MusicDiagnostics.event("capture_overrun","exclusive IPC queue full; restoring original audio")
+            if(!accepted) {
+                startupQueueOverrun=LoopbackProtocol.startupOverrun(firstPcmMs,now)
+                MusicDiagnostics.event("capture_overrun","exclusive IPC queue full; restoring original audio; startup=$startupQueueOverrun ageMs=${now-firstPcmMs}")
+            }
             return accepted
         }
-        override fun ended(reason: String) { fail("Exclusive route ended: "+reason.take(160)) }
+        override fun ended(reason: String) {
+            // Retry only a locally observed startup overflow with confirmed policy restoration.
+            // Permission, identity, format, device and service-death failures remain terminal.
+            if(startupQueueOverrun && reason=="capture: IllegalStateException; unregister=ok")
+                fail(LoopbackProtocol.STARTUP_OVERRUN_RESTORED)
+            else fail("Exclusive route ended: "+reason.take(160))
+        }
         override fun state(state: String) {
             if(active.get()) {
                 MusicDiagnostics.event("loopback",state.take(160))
@@ -107,6 +120,7 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
             var invalid=0L
             var nonzero=0L
             var off16Grid=0L
+            var firstBackpressureLogged=false
             while(active.get()) {
                 phase="wait_pcm"
                 val bytes=queue.poll(100,TimeUnit.MILLISECONDS)
@@ -146,6 +160,10 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
                 WavPlayer.offer(started,out,frames) {
                     if(!active.get() || !routeAvailable) false
                     else {
+                        if(!firstBackpressureLogged) {
+                            firstBackpressureLogged=true
+                            MusicDiagnostics.checkpoint("first_render_backpressure",queue.size)
+                        }
                         check(SystemClock.elapsedRealtime()<deadline) { "Exclusive render backpressure" }
                         true
                     }

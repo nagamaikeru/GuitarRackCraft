@@ -4,6 +4,13 @@ package com.varcain.guitarrackcraft.engine
 internal object LoopbackProtocol {
     const val MAX_BLOCK_BYTES=8192
     const val QUEUE_BLOCKS=16
+    const val STARTUP_RETRY_WINDOW_MS=2000L
+    const val STARTUP_RETRY_DELAY_MS=750L
+    const val STARTUP_OVERRUN_RESTORED="Exclusive startup IPC queue full; unregister=ok"
+    fun startupOverrun(firstPcmMs: Long, nowMs: Long): Boolean =
+        firstPcmMs>=0L && nowMs>=firstPcmMs && nowMs-firstPcmMs<STARTUP_RETRY_WINDOW_MS
+    fun retryStartup(attempt: Int, reason: String): Boolean =
+        attempt==0 && reason==STARTUP_OVERRUN_RESTORED
     fun shellIdentity(processUid: Int, packageUid: Int, attributionUid: Int, attributionPackage: String?): Boolean =
         processUid==2000 && packageUid==processUid && attributionUid==processUid &&
             attributionPackage=="com.android.shell"

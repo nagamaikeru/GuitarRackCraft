@@ -106,14 +106,9 @@ class MusicService : Service() {
                     MusicDiagnostics.route("loopback output selected",d)
                     val pkg=requireNotNull(intent.getStringExtra("pkg"))
                     captureUidPackage=pkg
-                    val version=++captureGeneration
                     val format=CaptureFormats.exclusiveIndex(intent.getIntExtra("exclusiveFormat",CaptureFormats.exclusiveCompatibilityIndex))
                     MusicDiagnostics.target(pkg,true,true)
-                    MusicDiagnostics.projection("not required (exclusive loopback)")
-                    val next=LoopbackInput(this,pkg,format,
-                        { msg -> main.post { if(version==captureGeneration) { status=msg; update() } } },
-                        { reason -> if(version==captureGeneration) { status=reason; stopSelf() } })
-                    capture=next; status="Preparing exclusive loopback"; next.start()
+                    startLoopbackAttempt(pkg,format,d.id,0)
                 }
                 CAPTURE -> {
                     check(Build.VERSION.SDK_INT>=29)
@@ -145,6 +140,47 @@ class MusicService : Service() {
             update()
         } catch(e: Exception) { status=e.message ?: "Unable to start music"; Log.e("MusicService",status,e); stopSelf() }
         return START_NOT_STICKY
+    }
+    private fun startLoopbackAttempt(pkg: String,format: Int,deviceId: Int,attempt: Int) {
+        val version=++captureGeneration
+        MusicDiagnostics.projection("not required (exclusive loopback)")
+        MusicDiagnostics.event("capture_attempt","exclusive attempt=${attempt+1}")
+        val next=LoopbackInput(this,pkg,format,
+            { msg -> main.post { if(version==captureGeneration) { status=msg; update() } } },
+            { reason ->
+                if(version==captureGeneration) {
+                    if(LoopbackProtocol.retryStartup(attempt,reason) &&
+                        LiveInput.shizukuReady() && MusicRoutes.find(this,true)?.id==deviceId) {
+                        // The source service has explicitly reported policy restoration.
+                        // Invalidate callbacks, destroy that owner, then start a fresh attempt.
+                        val retryVersion=++captureGeneration
+                        val routeVersion=routeGeneration.get()
+                        capture?.close()
+                        status="Recovering exclusive loopback (2/2)"
+                        MusicDiagnostics.event("capture_retry","startup IPC overflow; policy restored; retry scheduled")
+                        update()
+                        main.postDelayed({
+                            if(alive && retryVersion==captureGeneration && routeVersion==routeGeneration.get()) {
+                                if(!LiveInput.shizukuReady() || MusicRoutes.find(this,true)?.id!=deviceId) {
+                                    status="Exclusive retry cancelled: output or permission changed"
+                                    MusicDiagnostics.event("capture_retry","cancelled: output or permission changed")
+                                    stopSelf()
+                                } else {
+                                    try { startLoopbackAttempt(pkg,format,deviceId,attempt+1); update() }
+                                    catch(e: Exception) {
+                                        status="Exclusive retry failed"
+                                        MusicDiagnostics.event("capture_retry","failed: ${e.javaClass.simpleName}")
+                                        stopSelf()
+                                    }
+                                }
+                            }
+                        },LoopbackProtocol.STARTUP_RETRY_DELAY_MS)
+                    } else { status=reason; stopSelf() }
+                }
+            })
+        capture=next
+        status=if(attempt==0) "Preparing exclusive loopback" else "Retrying exclusive loopback"
+        next.start()
     }
     private fun startFile() {
         if(capture!=null || !WavPlayer.canPlay()) return

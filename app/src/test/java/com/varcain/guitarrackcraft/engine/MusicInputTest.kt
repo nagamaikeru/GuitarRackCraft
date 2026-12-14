@@ -78,6 +78,20 @@ class MusicInputTest {
         assertFalse(LoopbackProtocol.blockValid(2,4))
         assertFalse(LoopbackProtocol.blockValid(15,8))
     }
+    @Test fun exclusiveStartupRetryRequiresLocalEarlyOverflowAndRestoredPolicy() {
+        assertFalse(LoopbackProtocol.startupOverrun(-1L,100L))
+        assertFalse(LoopbackProtocol.startupOverrun(100L,99L))
+        assertTrue(LoopbackProtocol.startupOverrun(100L,100L))
+        assertTrue(LoopbackProtocol.startupOverrun(100L,2099L))
+        assertFalse(LoopbackProtocol.startupOverrun(100L,2100L))
+        val restored=LoopbackProtocol.STARTUP_OVERRUN_RESTORED
+        assertTrue(LoopbackProtocol.retryStartup(0,restored))
+        assertFalse(LoopbackProtocol.retryStartup(1,restored))
+        assertFalse(LoopbackProtocol.retryStartup(0,"Exclusive route ended: capture: IllegalStateException; unregister=ok"))
+        assertFalse(LoopbackProtocol.retryStartup(0,"Exclusive startup IPC queue full; unregister=failed, terminating service"))
+        assertFalse(LoopbackProtocol.retryStartup(0,"Original audio audible on exclusive route; restoring original audio"))
+        assertFalse(LoopbackProtocol.retryStartup(0,"Shizuku disconnected"))
+    }
     @Test fun exclusiveCompatibilityUses48kStereoPcm16() {
         val f=CaptureFormats.candidates[CaptureFormats.exclusiveCompatibilityIndex]
         assertEquals(48000,f.rate)
