@@ -75,7 +75,8 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                 }.getOrDefault("record path format unavailable")
                 var lastFormatReport=formatReport()
                 events.state(lastFormatReport)
-                check(events.ready(r.sampleRate,r.audioFormat)) { "loopback_client_rejected_format" }
+                // The sink is configured, but opening the output is deferred
+                // until we have a verified nonzero source block.
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 val buffer=ByteBuffer.allocateDirect(LoopbackProtocol.MAX_BLOCK_BYTES).order(ByteOrder.nativeOrder())
                 var lastRead=SystemClock.elapsedRealtime()
@@ -127,7 +128,19 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                     }
                     if(signal) {
                         lastSignal=now
-                        if(!firstSignal) { firstSignal=true; events.state("nonzero sink PCM received") }
+                        if(!firstSignal) {
+                            events.state("nonzero sink PCM received")
+                            phase="output handshake"
+                            check(events.ready(r.sampleRate,r.audioFormat)) { "loopback_client_rejected_format" }
+                            if(!running.get()) return@Thread
+                            // Authorization and active-player identity must
+                            // still hold after the bounded output handshake.
+                            check(p.sourceAllowed(targetPackage)) { "Source capture permission changed" }
+                            activeCount=p.permittedActiveCount()
+                            firstSignal=true
+                            phase="capture"
+                            if(activeCount==0) continue
+                        }
                     }
                     if(!firstSignal && now-lastSignal>10000) error("No permitted PCM after route registration")
                     if(!firstSignal) continue

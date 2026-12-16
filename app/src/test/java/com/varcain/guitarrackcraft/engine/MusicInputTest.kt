@@ -78,6 +78,33 @@ class MusicInputTest {
         assertFalse(LoopbackProtocol.blockValid(2,4))
         assertFalse(LoopbackProtocol.blockValid(15,8))
     }
+    @Test fun exclusiveOutputHandshakeRequiresFreshCallbacksNotJustStartedState() {
+        val stats=LongArray(69)
+        stats[46]=4
+        stats[55]=100
+        stats[56]=0
+        stats[57]=1
+        stats[58]=1
+        stats[59]=1
+        assertFalse(LoopbackProtocol.outputReady(stats,100L))
+        stats[55]=101
+        assertFalse(LoopbackProtocol.outputReady(stats,100L))
+        stats[55]=102
+        assertTrue(LoopbackProtocol.outputReady(stats,100L))
+        stats[56]=498
+        assertFalse(LoopbackProtocol.outputReady(stats,100L))
+        stats[56]=0
+        stats[27]=1
+        assertFalse(LoopbackProtocol.outputReady(stats,100L))
+        stats[27]=0
+        stats[57]=0
+        assertFalse(LoopbackProtocol.outputReady(stats,100L))
+        stats[57]=1
+        stats[46]=10
+        assertFalse(LoopbackProtocol.outputReady(stats,100L))
+        assertFalse(LoopbackProtocol.outputReady(LongArray(0),100L))
+        assertFalse(LoopbackProtocol.outputReady(stats,-1L))
+    }
     @Test fun exclusiveStartupRetryRequiresLocalEarlyOverflowAndRestoredPolicy() {
         assertFalse(LoopbackProtocol.startupOverrun(-1L,100L))
         assertFalse(LoopbackProtocol.startupOverrun(100L,99L))

@@ -13,6 +13,7 @@ import rikka.shizuku.Shizuku
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -25,7 +26,10 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
     private val main=Handler(Looper.getMainLooper())
     private val queue=ArrayBlockingQueue<ByteArray>(LoopbackProtocol.QUEUE_BLOCKS)
     private val args=Shizuku.UserServiceArgs(ComponentName(ctx,MusicLoopbackService::class.java))
-        .processNameSuffix("music_exclusive_v5").daemon(false).version(5)
+        .processNameSuffix("music_exclusive_v6").daemon(false).version(6)
+    private val sourceReady=CountDownLatch(1)
+    private val outputReady=CountDownLatch(1)
+    @Volatile private var outputVerified=false
     @Volatile private var token=0L
     @Volatile private var ready=false
     @Volatile private var firstPcmMs=-1L
@@ -41,9 +45,14 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
     private val callback=object: ILoopbackEvents.Stub() {
         override fun ready(sampleRate: Int, encoding: Int): Boolean {
             if(!active.get() || !routeAvailable || sampleRate!=f.rate || encoding!=f.encoding) return false
-            ready=true
-            MusicDiagnostics.event("loopback","policy and sink ready rate=$sampleRate encoding=$encoding; acoustic output unverified")
-            return true
+            // The source has already captured permitted nonzero PCM. Hold the
+            // first block on the source side until the new Android output moves.
+            MusicDiagnostics.event("loopback","policy and first signal ready rate=$sampleRate encoding=$encoding")
+            sourceReady.countDown()
+            val completed=try { outputReady.await(LoopbackProtocol.OUTPUT_HANDSHAKE_TIMEOUT_MS,TimeUnit.MILLISECONDS) }
+                catch(_: InterruptedException) { Thread.currentThread().interrupt(); false }
+            ready=completed && outputVerified && active.get() && routeAvailable
+            return ready
         }
         override fun pcm(block: ByteArray): Boolean {
             if(!active.get() || !ready || !routeAvailable || !LoopbackProtocol.blockValid(block.size,f.frameBytes)) return false
@@ -97,6 +106,22 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
             phase="configure_eq"
             EqProfiles.apply(ctx,EqProfiles.load(ctx,device),f.rate)
             if(!active.get()) return
+            // Prepare memory and establish the permitted source route first.
+            // Opening AAudio before the policy switch can leave it Started
+            // but without callbacks when the first captured PCM arrives.
+            val raw=ByteBuffer.allocateDirect(LoopbackProtocol.MAX_BLOCK_BYTES).order(ByteOrder.nativeOrder())
+            val pcm=ByteBuffer.allocateDirect(LoopbackProtocol.MAX_BLOCK_BYTES*2).order(ByteOrder.nativeOrder())
+            MusicRoutes.bind(device)
+            phase="wait_source_ready"
+            main.post {
+                if(active.get()) {
+                    try { bound=true; Shizuku.bindUserService(args,connection) }
+                    catch(e: Exception) { fail("Exclusive bind failed: ${e.javaClass.simpleName}") }
+                }
+            }
+            check(sourceReady.await(35000L,TimeUnit.MILLISECONDS)) { "Exclusive source handshake timeout" }
+            if(!active.get() || !routeAvailable) return
+            check(MusicRoutes.find(ctx,true)?.id==device.id) { "Selected output unavailable" }
             MusicDiagnostics.event("loopback","requested VST and output rate=${f.rate}")
             phase="begin_live"
             MusicDiagnostics.checkpoint("before_begin_live",queue.size)
@@ -106,17 +131,32 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
             token=started
             MusicDiagnostics.checkpoint("after_begin_live",queue.size)
             MusicDiagnostics.event("loopback","opened VST processing rate=${AudioEngine.getSampleRate().toInt()}")
-            if(!active.get()) return
-            MusicRoutes.bind(device)
-            main.post {
-                if(active.get()) {
-                    try { bound=true; Shizuku.bindUserService(args,connection) }
-                    catch(e: Exception) { fail("Exclusive bind failed: ${e.javaClass.simpleName}") }
+            if(!active.get() || !routeAvailable) return
+            phase="verify_output_callbacks"
+            val native=NativeEngine.getInstance()
+            fun awaitCallbacks(): Boolean {
+                val baseline=LoopbackProtocol.outputCallbacks(native.nativeMusicDiagnostics())
+                val deadline=SystemClock.elapsedRealtime()+LoopbackProtocol.OUTPUT_READY_WAIT_MS
+                while(active.get() && routeAvailable && SystemClock.elapsedRealtime()<deadline) {
+                    if(LoopbackProtocol.outputReady(native.nativeMusicDiagnostics(),baseline)) return true
+                    Thread.sleep(10)
                 }
+                return false
             }
-            val raw=ByteBuffer.allocateDirect(LoopbackProtocol.MAX_BLOCK_BYTES).order(ByteOrder.nativeOrder())
-            val pcm=ByteBuffer.allocateDirect(LoopbackProtocol.MAX_BLOCK_BYTES*2).order(ByteOrder.nativeOrder())
-            val startup=SystemClock.elapsedRealtime()+35000L
+            var moving=awaitCallbacks()
+            if(!active.get() || !routeAvailable) return
+            if(!moving) {
+                // No PCM has been handed off yet: reopen the same selected
+                // endpoint once without discarding or bypassing VST data.
+                MusicDiagnostics.checkpoint("output_callback_startup_stalled",queue.size)
+                check(MusicRoutes.find(ctx,true)?.id==device.id) { "Selected output unavailable" }
+                if(native.nativeMusicRoute(device.id)) moving=awaitCallbacks()
+            }
+            check(moving && active.get() && routeAvailable) { "Exclusive output callbacks unavailable" }
+            MusicDiagnostics.checkpoint("output_callbacks_verified",queue.size)
+            outputVerified=true
+            outputReady.countDown()
+            val startup=SystemClock.elapsedRealtime()+5000L
             var lastReport=SystemClock.elapsedRealtime()
             var framesSeen=0L
             var peak=0f
@@ -185,6 +225,8 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
                     "Exclusive render backpressure" -> "offer_timeout_250ms"
                     "Music render worker stopped" -> "native_offer_rejected"
                     "Exclusive route did not deliver PCM" -> "pcm_startup_timeout"
+                    "Exclusive source handshake timeout" -> "source_handshake_timeout"
+                    "Exclusive output callbacks unavailable" -> "output_callbacks_unavailable"
                     "Selected output unavailable" -> "output_not_found"
                     else -> "exception"
                 }
@@ -192,12 +234,15 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
                 fail("Exclusive render stopped at ${f.label}: $phase/$code/${e.javaClass.simpleName}")
             }
         } finally {
+            outputReady.countDown()
             monitoring=false
             if(token!=0L) WavPlayer.releaseLive(token)
         }
     }
     private fun fail(reason: String) {
         if(active.compareAndSet(true,false)) {
+            sourceReady.countDown()
+            outputReady.countDown()
             MusicDiagnostics.event("capture_failure",reason)
             // Take the snapshot before the worker finally block unloads the queues.
             MusicDiagnostics.checkpoint("before_failure_cleanup",queue.size,reason.take(200))
@@ -214,6 +259,8 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
     override fun close() {
         if(!closed.compareAndSet(false,true)) return
         active.set(false); monitoring=false; queue.clear()
+        sourceReady.countDown()
+        outputReady.countDown()
         worker?.interrupt()
         if(token!=0L) WavPlayer.releaseLive(token)
         Shizuku.removeBinderDeadListener(dead)
