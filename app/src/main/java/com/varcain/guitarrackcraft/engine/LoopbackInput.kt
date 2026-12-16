@@ -4,6 +4,7 @@ package com.varcain.guitarrackcraft.engine
 import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
+import android.media.AudioDeviceInfo
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -15,7 +16,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal class LoopbackInput(private val ctx: Context, private val pkg: String, formatIndex: Int,
+internal class LoopbackInput(private val ctx: Context, private val pkg: String, formatIndex: Int, private val retry: Boolean,
     private val message: (String)->Unit,private val terminated: (String)->Unit) : MusicCapture {
     private val selectedIndex=CaptureFormats.exclusiveIndex(formatIndex)
     private val f=CaptureFormats.exclusiveCandidates[selectedIndex]
@@ -99,7 +100,9 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
             MusicDiagnostics.event("loopback","requested VST and output rate=${f.rate}")
             phase="begin_live"
             MusicDiagnostics.checkpoint("before_begin_live",queue.size)
-            val started=WavPlayer.beginLive(ctx,f.rate,device.id)
+            val stableBluetooth=retry && device.type in listOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,AudioDeviceInfo.TYPE_HEARING_AID)
+            val started=WavPlayer.beginLive(ctx,f.rate,device.id,stableBluetooth)
             token=started
             MusicDiagnostics.checkpoint("after_begin_live",queue.size)
             MusicDiagnostics.event("loopback","opened VST processing rate=${AudioEngine.getSampleRate().toInt()}")

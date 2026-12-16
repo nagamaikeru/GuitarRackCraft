@@ -145,7 +145,7 @@ class MusicService : Service() {
         val version=++captureGeneration
         MusicDiagnostics.projection("not required (exclusive loopback)")
         MusicDiagnostics.event("capture_attempt","exclusive attempt=${attempt+1}")
-        val next=LoopbackInput(this,pkg,format,
+        val next=LoopbackInput(this,pkg,format,attempt>0,
             { msg -> main.post { if(version==captureGeneration) { status=msg; update() } } },
             { reason ->
                 if(version==captureGeneration) {
@@ -245,7 +245,9 @@ class MusicService : Service() {
             if(!alive) return
             if(isForeground) {
                 val stats=NativeEngine.getInstance().nativeMusicStats()
-                if(stats[0]==1) {
+                // During exclusive startup the previous session may still expose its VST error.
+                // The new worker reports initialization failure itself; enforce errors once it monitors PCM.
+                if(stats[0]==1 && (capture !is LoopbackInput || capture?.monitoring==true)) {
                     status="VST stopped responding. Reopen the plugin and reload the source"
                     WavPlayer.pauseNative()
                     if(capture is LoopbackInput) { stopSelf(); return }

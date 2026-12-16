@@ -113,6 +113,14 @@ int main() {
     assert(e.buffered()>=1200);
     e.onAudioReady(oboe::mockStream,big.data(),1200);
     assert(e.getWavPositionSec()==1200.0/48000);
+    // An explicit Bluetooth recovery profile skips the fast endpoint even when granted.
+    assert(e.beginMusic(25,48000,0,0,7,20,513,true));
+    auto stableRetry=e.diagnostics();
+    assert(stableRetry[65]==1 && stableRetry[66]==0 && stableRetry[61]==2048 && stableRetry[4]==512);
+    // The next ordinary head tracking session must still request fast output.
+    assert(e.beginMusic(26,48000,0,0,7,20,512,true));
+    auto fastAgain=e.diagnostics();
+    assert(fastAgain[65]==1 && fastAgain[66]==1 && fastAgain[61]==1024);
     oboe::mockFastGranted=false;
     assert(e.beginMusic(23,48000,0,1,7,20,512));
     auto fallback=e.diagnostics();

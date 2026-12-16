@@ -203,6 +203,7 @@ private:
     uint32_t primeTarget_ = 2048, renderTarget_ = 8192;
     int outputBufferRequest_ = 2048;
     bool headTrackingProfile_ = false, openedHeadTrackingProfile_ = false;
+    bool headTrackingSharedRetry_ = false;
     std::atomic<int> actualLowLatency_{0}, actualBurst_{0};
     std::atomic<uint32_t> headTrackingQueueFloor_{0};
     uint32_t effectiveRenderTarget() const {

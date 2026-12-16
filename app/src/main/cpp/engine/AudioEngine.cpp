@@ -95,7 +95,9 @@ bool AudioEngine::beginMusic(int64_t token, int rate, int64_t startFrame, double
     if (!HeadphoneEq::valid(eqSpec_, rate)) { error_=4; return false; }
     quiesce();
     loaded_=false; playing_=false;
-    headTrackingProfile_ = outputFrames == 512; // reserved explicit profile; old presets unchanged
+    // 513 requests standard shared AAudio on a Bluetooth recovery attempt only.
+    headTrackingSharedRetry_ = live && outputFrames == 513;
+    headTrackingProfile_ = outputFrames == 512 || headTrackingSharedRetry_;
     headTrackingQueueFloor_=0;
     outputBufferRequest_=std::clamp(outputFrames, 1024, 8192);
     prefetchMs=std::clamp(prefetchMs, 20, live ? 250 : 1000);
@@ -399,7 +401,7 @@ bool AudioEngine::createAudioStreams(float rate) {
         }
         return true;
     };
-    const bool fast = headTrackingProfile_ && open(true);
+    const bool fast = headTrackingProfile_ && !headTrackingSharedRetry_ && open(true);
     if (!fast && !open(false)) return false;
     openedHeadTrackingProfile_=headTrackingProfile_;
     actualLowLatency_=fast ? 1 : 0;

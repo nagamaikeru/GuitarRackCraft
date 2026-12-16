@@ -93,11 +93,15 @@ object WavPlayer {
             } else off+=n
         }
     }
-    @Synchronized internal fun beginLive(ctx: Context,rate: Int,device: Int): Long {
+    @Synchronized internal fun beginLive(ctx: Context,rate: Int,device: Int,stableBluetoothRetry: Boolean=false): Long {
         attach(ctx); val id=generation.incrementAndGet(); task?.cancel(true); source=null
         wantPlay=false; readyToken=-1; track.value=Track()
         val buffering=MusicControls.buffer(ctx,true)
-        check(native.nativeBeginMusic(id,rate,0,0.0,device,buffering.millis,buffering.frames,true)) { "Capture or EQ format unavailable at $rate Hz" }
+        val outputFrames=if(stableBluetoothRetry && buffering.mode==MusicControls.Mode.HEAD_TRACKING)
+            MusicControls.HEAD_TRACKING_SHARED_RETRY else buffering.frames
+        if(outputFrames==MusicControls.HEAD_TRACKING_SHARED_RETRY)
+            MusicDiagnostics.event("capture_retry","Bluetooth retry: standard shared AAudio; head tracking retained")
+        check(native.nativeBeginMusic(id,rate,0,0.0,device,buffering.millis,outputFrames,true)) { "Capture or EQ format unavailable at $rate Hz" }
         live=true
         return id
     }

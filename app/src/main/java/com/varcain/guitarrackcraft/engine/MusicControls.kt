@@ -36,6 +36,8 @@ internal object MusicControls {
     fun key(live: Boolean)=if(live) "captureStability" else "fileStability"
     fun prefetchOptions(live: Boolean)=if(live) listOf(35,75,150,250) else listOf(250,500,1000)
     val sizeOptions=listOf(1024,2048,4096,8192)
+    // Internal native profile selector; never saved as a user buffer size.
+    const val HEAD_TRACKING_SHARED_RETRY=513
     fun custom(ctx: Context,live: Boolean)=Buffer(Mode.CUSTOM,
         prefs(ctx).getInt(key(live)+"Ms",if(live) 75 else 500),
         prefs(ctx).getInt(key(live)+"Frames",2048))
