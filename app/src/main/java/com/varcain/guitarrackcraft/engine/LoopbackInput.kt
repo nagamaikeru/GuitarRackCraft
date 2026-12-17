@@ -26,7 +26,7 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
     private val main=Handler(Looper.getMainLooper())
     private val queue=ArrayBlockingQueue<ByteArray>(LoopbackProtocol.QUEUE_BLOCKS)
     private val args=Shizuku.UserServiceArgs(ComponentName(ctx,MusicLoopbackService::class.java))
-        .processNameSuffix("music_exclusive_v6").daemon(false).version(6)
+        .processNameSuffix("music_exclusive_v7").daemon(false).version(7)
     private val sourceReady=CountDownLatch(1)
     private val outputReady=CountDownLatch(1)
     @Volatile private var outputVerified=false
@@ -45,8 +45,8 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
     private val callback=object: ILoopbackEvents.Stub() {
         override fun ready(sampleRate: Int, encoding: Int): Boolean {
             if(!active.get() || !routeAvailable || sampleRate!=f.rate || encoding!=f.encoding) return false
-            // The source has already captured permitted nonzero PCM. Hold the
-            // first block on the source side until the new Android output moves.
+            // The source has already captured permitted nonzero PCM and keeps
+            // draining it until the new Android output moves.
             MusicDiagnostics.event("loopback","policy and first signal ready rate=$sampleRate encoding=$encoding")
             sourceReady.countDown()
             val completed=try { outputReady.await(LoopbackProtocol.OUTPUT_HANDSHAKE_TIMEOUT_MS,TimeUnit.MILLISECONDS) }
@@ -58,7 +58,14 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
             if(!active.get() || !ready || !routeAvailable || !LoopbackProtocol.blockValid(block.size,f.frameBytes)) return false
             val now=SystemClock.elapsedRealtime()
             if(firstPcmMs<0L) firstPcmMs=now
-            val accepted=queue.offer(block)
+            var accepted=queue.offer(block)
+            // Give a short startup render spike a chance to clear without
+            // increasing the queue capacity or dropping any delivered PCM.
+            if(!accepted && LoopbackProtocol.startupOverrun(firstPcmMs,now)) {
+                accepted=try { queue.offer(block,LoopbackProtocol.STARTUP_IPC_OFFER_WAIT_MS,TimeUnit.MILLISECONDS) }
+                    catch(_: InterruptedException) { Thread.currentThread().interrupt(); return false }
+            }
+            if(!active.get() || !routeAvailable) return false
             if(!accepted) {
                 startupQueueOverrun=LoopbackProtocol.startupOverrun(firstPcmMs,now)
                 MusicDiagnostics.event("capture_overrun","exclusive IPC queue full; restoring original audio; startup=$startupQueueOverrun ageMs=${now-firstPcmMs}")
@@ -135,10 +142,10 @@ internal class LoopbackInput(private val ctx: Context, private val pkg: String, 
             phase="verify_output_callbacks"
             val native=NativeEngine.getInstance()
             fun awaitCallbacks(): Boolean {
-                val baseline=LoopbackProtocol.outputCallbacks(native.nativeMusicDiagnostics())
+                val proof=LoopbackProtocol.OutputCallbackProof(native.nativeMusicDiagnostics())
                 val deadline=SystemClock.elapsedRealtime()+LoopbackProtocol.OUTPUT_READY_WAIT_MS
                 while(active.get() && routeAvailable && SystemClock.elapsedRealtime()<deadline) {
-                    if(LoopbackProtocol.outputReady(native.nativeMusicDiagnostics(),baseline)) return true
+                    if(proof.observe(native.nativeMusicDiagnostics())) return true
                     Thread.sleep(10)
                 }
                 return false

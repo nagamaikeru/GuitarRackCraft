@@ -105,6 +105,54 @@ class MusicInputTest {
         assertFalse(LoopbackProtocol.outputReady(LongArray(0),100L))
         assertFalse(LoopbackProtocol.outputReady(stats,-1L))
     }
+    @Test fun exclusiveHandshakeCanDrainWhileOutputIsPendingAndTimesOut() {
+        val gate=LoopbackProtocol.SourceHandshake(100L)
+        assertEquals(LoopbackProtocol.HandshakeState.PENDING,gate.state(100L))
+        assertEquals(LoopbackProtocol.HandshakeState.PENDING,gate.state(500L))
+        gate.complete(true)
+        assertEquals(LoopbackProtocol.HandshakeState.ACCEPTED,gate.state(501L))
+        gate.complete(false)
+        assertEquals(LoopbackProtocol.HandshakeState.ACCEPTED,gate.state(502L))
+
+        val stalled=LoopbackProtocol.SourceHandshake(100L)
+        val expired=100L+LoopbackProtocol.SOURCE_HANDSHAKE_TIMEOUT_MS
+        assertEquals(LoopbackProtocol.HandshakeState.PENDING,stalled.state(expired-1))
+        assertEquals(LoopbackProtocol.HandshakeState.TIMED_OUT,stalled.state(expired))
+        stalled.complete(true)
+        assertEquals(LoopbackProtocol.HandshakeState.TIMED_OUT,stalled.state(expired+1))
+        val rejected=LoopbackProtocol.SourceHandshake(100L)
+        rejected.complete(false)
+        assertEquals(LoopbackProtocol.HandshakeState.REJECTED,rejected.state(200L))
+    }
+
+    @Test fun exclusiveCallbackProofRequiresProgressOnSameGeneration() {
+        val stats=LongArray(69)
+        stats[46]=4; stats[51]=2; stats[55]=100
+        stats[57]=1; stats[58]=1; stats[59]=1
+        val proof=LoopbackProtocol.OutputCallbackProof(stats)
+        stats[55]=102
+        assertFalse(proof.observe(stats))
+        assertFalse(proof.observe(stats))
+        stats[55]=103
+        assertTrue(proof.observe(stats))
+
+        val stale=LoopbackProtocol.OutputCallbackProof(stats)
+        stats[55]=105
+        assertFalse(stale.observe(stats))
+        stats[56]=61
+        assertFalse(stale.observe(stats))
+        stats[56]=0; stats[55]=106
+        assertFalse(stale.observe(stats))
+        stats[55]=107
+        assertTrue(stale.observe(stats))
+
+        val recycled=LoopbackProtocol.OutputCallbackProof(stats)
+        stats[55]=109; stats[51]=3
+        assertFalse(recycled.observe(stats))
+        stats[55]=110
+        assertFalse(recycled.observe(stats))
+    }
+
     @Test fun exclusiveStartupRetryRequiresLocalEarlyOverflowAndRestoredPolicy() {
         assertFalse(LoopbackProtocol.startupOverrun(-1L,100L))
         assertFalse(LoopbackProtocol.startupOverrun(100L,99L))

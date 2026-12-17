@@ -87,6 +87,9 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                 var previousCount=-1
                 var lastSourceRates=""
                 var nextFormatCheck=0L
+                var handshake: LoopbackProtocol.SourceHandshake?=null
+                var handshakeStart=0L
+                var startupDiscardedFrames=0L
                 phase="capture"
                 while(running.get()) {
                     val now=SystemClock.elapsedRealtime()
@@ -106,6 +109,24 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                         if(rates!=lastSourceRates) { events.state("source player reported rates=$rates"); lastSourceRates=rates }
                         nextFormatCheck=now+2000
                     }
+                    // Check the result even during silence, a paused player or a
+                    // zero-byte read. Failure must still reach policy rollback.
+                    val pending=handshake
+                    if(pending!=null) {
+                        when(pending.state(SystemClock.elapsedRealtime())) {
+                            LoopbackProtocol.HandshakeState.PENDING -> Unit
+                            LoopbackProtocol.HandshakeState.REJECTED -> error("loopback_client_rejected_format")
+                            LoopbackProtocol.HandshakeState.TIMED_OUT -> error("loopback_output_handshake_timeout")
+                            LoopbackProtocol.HandshakeState.ACCEPTED -> {
+                                if(!running.get()) return@Thread
+                                check(p.sourceAllowed(targetPackage)) { "Source capture permission changed" }
+                                activeCount=p.permittedActiveCount()
+                                handshake=null
+                                phase="capture"
+                                events.state("output handshake complete elapsedMs=${SystemClock.elapsedRealtime()-handshakeStart} discardedStartupFrames=$startupDiscardedFrames sinkBufferFrames=${r.bufferSizeInFrames} rate=${f.rate}")
+                            }
+                        }
+                    }
                     buffer.clear()
                     val bytes=r.read(buffer,buffer.capacity(),AudioRecord.READ_NON_BLOCKING)
                     if(bytes<0) error("Sink read failed: $bytes")
@@ -115,6 +136,13 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                     }
                     lastRead=now
                     check(LoopbackProtocol.blockValid(bytes,f.frameBytes)) { "Invalid sink block" }
+                    // Continuously drain the exclusive sink while the output is
+                    // unverified. Do not enqueue old PCM, which would create a
+                    // burst (and stale audio) once playback starts.
+                    if(handshake!=null) {
+                        startupDiscardedFrames+=bytes/f.frameBytes
+                        continue
+                    }
                     // Never forward blocks when source policy/identity is not verified.
                     if(activeCount==0) {
                         lastSignal=now
@@ -131,15 +159,19 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                         if(!firstSignal) {
                             events.state("nonzero sink PCM received")
                             phase="output handshake"
-                            check(events.ready(r.sampleRate,r.audioFormat)) { "loopback_client_rejected_format" }
-                            if(!running.get()) return@Thread
-                            // Authorization and active-player identity must
-                            // still hold after the bounded output handshake.
-                            check(p.sourceAllowed(targetPackage)) { "Source capture permission changed" }
-                            activeCount=p.permittedActiveCount()
                             firstSignal=true
-                            phase="capture"
-                            if(activeCount==0) continue
+                            handshakeStart=SystemClock.elapsedRealtime()
+                            val gate=LoopbackProtocol.SourceHandshake(handshakeStart)
+                            handshake=gate
+                            val rate=r.sampleRate
+                            val encoding=r.audioFormat
+                            // The synchronous Binder wait belongs on a separate,
+                            // one-shot thread, not the AudioRecord reader.
+                            Thread({
+                                gate.complete(runCatching { events.ready(rate,encoding) }.getOrDefault(false))
+                            },"Music exclusive output handshake").apply { isDaemon=true }.start()
+                            startupDiscardedFrames+=bytes/f.frameBytes
+                            continue
                         }
                     }
                     if(!firstSignal && now-lastSignal>10000) error("No permitted PCM after route registration")
@@ -147,6 +179,7 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                     val block=ByteArray(bytes)
                     buffer.position(0); buffer.get(block)
                     // Synchronous, bounded callback: no unbounded Binder transaction backlog.
+                    if(!running.get()) return@Thread
                     check(events.pcm(block)) { "Client backpressure or cancellation" }
                 }
             } catch(e: Throwable) {
@@ -162,7 +195,7 @@ class MusicLoopbackService(private val context: Context) : IMusicLoopback.Stub()
                         "loopback_buffer_unsupported","loopback_policy_registration_failed",
                         "loopback_sink_unavailable","loopback_sink_format_mismatch",
                         "loopback_record_permission_missing","loopback_registered_address_missing",
-                        "loopback_sink_not_recording","loopback_client_rejected_format")) reason="$phase: $code"
+                        "loopback_sink_not_recording","loopback_client_rejected_format","loopback_output_handshake_timeout")) reason="$phase: $code"
                     if(cause is IllegalStateException && cause.message?.startsWith("Source")==true)
                         reason="$phase: source permission or identity rejected"
                     if(cause is IllegalStateException && cause.message?.startsWith("Selected")==true)
