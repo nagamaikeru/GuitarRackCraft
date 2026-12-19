@@ -12,7 +12,12 @@ internal object HostDiagnosticSummary {
     private const val TAIL=262144
     private const val MAX_FILES=12
     private const val MAX_EVENTS=96
-    private val filename=Regex("""vst_host(?:_v[A-Za-z0-9-]+)?\.log""")
+    private val filename=Regex("""vst_host(?:_v[A-Za-z0-9-]+|_installer)?\.log""")
+    internal fun logKind(name: String): String? = when {
+        !filename.matches(name) -> null
+        name=="vst_host_installer.log" -> "installer"
+        else -> "plugin_host"
+    }
     private val code=Regex("""\bcode=(?:0x)?([0-9a-fA-F]{1,8})\b""")
     private val tid=Regex("""\btid (?:0x)?([0-9a-fA-F]{1,8})\b""")
     private val fault=Regex("""\bfault=0x([0-9a-fA-F]{1,16})\b""")
@@ -76,11 +81,12 @@ internal object HostDiagnosticSummary {
         return if(skipPartial) lines.drop(1) else lines
     }
     fun collect(cache: File,startedUnixMs: Long): JSONObject {
-        val files=cache.listFiles { f -> f.isFile && filename.matches(f.name) }
+        val files=cache.listFiles { f -> f.isFile && logKind(f.name)!=null }
             ?.sortedByDescending { it.lastModified() }.orEmpty()
         val summaries=JSONArray()
         for(file in files.take(MAX_FILES)) {
-            val item=JSONObject().put("modifiedUnixMs",file.lastModified())
+            val item=JSONObject().put("logKind",logKind(file.name))
+                .put("modifiedUnixMs",file.lastModified())
                 .put("modifiedDuringRecording",startedUnixMs>0 && file.lastModified()>=startedUnixMs)
             try {
                 RandomAccessFile(file,"r").use { f ->

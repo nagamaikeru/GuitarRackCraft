@@ -42,6 +42,7 @@ import com.varcain.guitarrackcraft.debug.DebugHooks
 import com.varcain.guitarrackcraft.engine.AudioEngine
 import com.varcain.guitarrackcraft.engine.EngineInitHelper
 import com.varcain.guitarrackcraft.engine.LegacyMigrationGate
+import com.varcain.guitarrackcraft.engine.MusicDiagnostics
 import com.varcain.guitarrackcraft.ui.loading.PluginExtractScreen
 import com.varcain.guitarrackcraft.ui.navigation.AppNavigation
 import com.varcain.guitarrackcraft.ui.theme.GuitarRackCraftTheme
@@ -103,6 +104,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        MusicDiagnostics.startAutomatically(this)
         if (LegacyMigrationGate.needsDecision(this)) {
             waitingForMigration=true
             if (savedInstanceState?.getBoolean("waitingForMigration") != true) {

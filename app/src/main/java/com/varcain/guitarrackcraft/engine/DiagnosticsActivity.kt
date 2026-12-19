@@ -26,7 +26,7 @@ class DiagnosticsActivity : Activity() {
     private val tick=object : Runnable {
         override fun run() {
             val o=MusicDiagnostics.now()
-            state.text=if(MusicDiagnostics.recording) "Recording · 500 ms samples" else "Recording stopped"
+            state.text=if(MusicDiagnostics.recording) "Recording · 1 s samples" else "Recording stopped"
             mark.isEnabled=MusicDiagnostics.recording
             fun rate(key: String)=o.optLong(key).takeIf { it>0 }?.let { "$it Hz" } ?: "unknown"
             fun n(key: String)=o.optLong(key).toString()

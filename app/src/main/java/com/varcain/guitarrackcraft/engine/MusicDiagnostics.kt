@@ -4,6 +4,9 @@ package com.varcain.guitarrackcraft.engine
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.os.SystemClock
+import android.util.AtomicFile
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import com.varcain.guitarrackcraft.BuildConfig
 import org.json.JSONArray
 import org.json.JSONObject
@@ -21,6 +24,57 @@ internal object MusicDiagnostics {
     private var criticalDropped=0L
     private val periodicKinds=setOf("sample","capture_pcm","capture_sessions","head_tracking_timing","external_head_bridge_timing")
     private var sampler: ScheduledFuture<*>?=null
+    private var autoStarted=false
+    @Volatile private var journal: AtomicFile?=null
+    @Volatile private var previousSession: JSONObject?=null
+    private val journalPending=AtomicBoolean(false)
+    private var lastJournalMs=0L
+    // Only an abridged journal is retained on disk. Full diagnostics stay in
+    // the existing bounded memory rings; no raw PCM or native log text.
+    fun startAutomatically(context: Context) {
+        synchronized(lock) {
+            if(autoStarted) return
+            autoStarted=true
+            runCatching {
+                val file=AtomicFile(File(context.noBackupFilesDir,"music-diagnostics-last.json"))
+                journal=file
+                executor.execute {
+                    previousSession=runCatching {
+                        file.openRead().use { JSONObject(it.bufferedReader().readText()) }
+                    }.getOrNull()
+                }
+            }
+            start()
+            event("app_start","automatic recording")
+        }
+    }
+    private fun requestJournal() {
+        if(journal==null || !journalPending.compareAndSet(false,true)) return
+        executor.execute {
+            journalPending.set(false)
+            runCatching { writeJournal() }
+        }
+    }
+    private fun writeJournal() {
+        val file=journal ?: return
+        val snapshot=synchronized(lock) {
+            JSONObject().put("version",5).put("appVersion",BuildConfig.VERSION_NAME)
+                .put("appVersionCode",BuildConfig.VERSION_CODE).put("startedUnixMs",wallStart)
+                .put("savedUnixMs",System.currentTimeMillis())
+                .put("expiredCriticalRecords",criticalDropped+maxOf(0,criticalHistory.size-256))
+                .put("criticalEvents",JSONArray(criticalHistory.toList().takeLast(256)))
+                .put("lastSample",history.lastOrNull { it.optString("kind")=="sample" } ?: JSONObject.NULL)
+        }
+        lastJournalMs=SystemClock.elapsedRealtime()
+        val out=file.startWrite()
+        try {
+            out.write(snapshot.toString().toByteArray(Charsets.UTF_8))
+            file.finishWrite(out)
+        } catch(e: Exception) {
+            file.failWrite(out)
+            throw e
+        }
+    }
     private var wallStart=0L
     private var monoStart=0L
     private var dropped=0L
@@ -134,7 +188,10 @@ internal object MusicDiagnostics {
     }
     // Events accept technical labels only. Target app is an allowlisted label; no filenames, addresses, stack traces or PCM.
     fun event(kind: String,value: String) {
-        if(recording) add(kind,JSONObject().put("value",value))
+        if(recording) {
+            add(kind,JSONObject().put("value",value))
+            if(kind=="app_start" || kind=="wine_staging" || kind=="vst_installer" || kind=="recording") requestJournal()
+        }
     }
     // Immediate numeric snapshot, independent of 1-second samples. Do not export PCM,
     // arbitrary exception messages, file names or stack traces from another app.
@@ -155,7 +212,12 @@ internal object MusicDiagnostics {
             history.clear(); dropped=0; criticalHistory.clear(); criticalDropped=0
             wallStart=System.currentTimeMillis(); monoStart=SystemClock.elapsedRealtime()
             recording=true
-            sampler=executor.scheduleWithFixedDelay({ runCatching { add("sample",now()) } },0,1000,TimeUnit.MILLISECONDS)
+            sampler=executor.scheduleWithFixedDelay({
+                runCatching { add("sample",now()) }
+                if(journal!=null && SystemClock.elapsedRealtime()-lastJournalMs>=15_000L) {
+                    runCatching { writeJournal() }
+                }
+            },0,1000,TimeUnit.MILLISECONDS)
         }
         event("recording","started")
     }
@@ -183,6 +245,7 @@ internal object MusicDiagnostics {
                 .getOrElse { JSONObject().put("readError",it.javaClass.simpleName) }
             exported.put("wineHostDiagnostics",hosts)
         }
+        previousSession?.let { exported.put("previousSession",it) }
         return exported.put("current",now()).toString(2)
     }
 }

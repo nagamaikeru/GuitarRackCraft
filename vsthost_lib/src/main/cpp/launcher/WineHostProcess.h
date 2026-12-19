@@ -72,6 +72,8 @@ public:
      *  out of the live rack path. */
     bool bootstrapServices();
     bool waitFor(int timeoutMs);
+    // Nonblocking installer poll. Retire a reaped PID before destruction.
+    int pollExitCode();
     void killHard();
     bool isRunning() const { return pid_ > 0; }
     pid_t pid() const { return pid_; }

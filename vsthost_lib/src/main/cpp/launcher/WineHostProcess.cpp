@@ -1480,6 +1480,21 @@ bool WineHostProcess::start() {
     return true;
 }
 
+int WineHostProcess::pollExitCode() {
+    if (pid_ <= 0) return -1;
+    int status = 0;
+    const pid_t r = ::waitpid(pid_, &status, WNOHANG);
+    if (r == 0) return -2;
+    if (r < 0 && errno != ECHILD) return -2;
+    // The child was reaped (or is no longer ours). The destructor must
+    // never signal the stale numeric PID, which may have been reused.
+    stopWatchdog();
+    pid_ = -1;
+    if (r < 0) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status)
+         : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+}
+
 bool WineHostProcess::waitFor(int timeoutMs) {
     if (pid_ <= 0) return true;
     const int slice_ms = 10;

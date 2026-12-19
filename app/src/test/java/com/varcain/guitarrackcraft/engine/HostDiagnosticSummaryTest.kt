@@ -5,6 +5,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HostDiagnosticSummaryTest {
+    @Test fun installerLogIsAllowlistedWithoutBroadeningOtherNames() {
+        assertEquals("installer",HostDiagnosticSummary.logKind("vst_host_installer.log"))
+        assertEquals("plugin_host",HostDiagnosticSummary.logKind("vst_host_v123-abc.log"))
+        assertEquals("plugin_host",HostDiagnosticSummary.logKind("vst_host.log"))
+        assertNull(HostDiagnosticSummary.logKind("vst_host_private.log"))
+        assertNull(HostDiagnosticSummary.logKind("../vst_host_installer.log"))
+    }
     @Test fun workerFaultsAreStructured() {
         val a=HostDiagnosticSummary.parse("[vst3_host] UnhandledFilter: code=c000001d on tid 4a -> ExitThread (keep process+editor alive)")!!
         assertEquals("unhandled_worker_exception",a.kind)
