@@ -25,8 +25,9 @@ name: CI
 
 on:
   push:
-    branches: [music-stereo, music-stability]
+    branches: [hpl-baseline-1130]
     paths:
+      - 'app/build.gradle.kts'
       - 'MusicStereo.patch'
       - '3rd_party/patches/**'
       - 'app/src/**'

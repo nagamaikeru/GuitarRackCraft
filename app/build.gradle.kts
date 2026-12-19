@@ -48,7 +48,7 @@ android {
     ndkVersion = toolchain.getProperty("ndk.version")
 
     defaultConfig {
-        applicationId = "com.varcain.guitarrackcraft.musicstereo"
+        applicationId = "com.varcain.guitarrackcraft.musicstereo.baseline"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = 35
         // Releases set these with -PgrcVersionCode / -PgrcVersionName (CI:
