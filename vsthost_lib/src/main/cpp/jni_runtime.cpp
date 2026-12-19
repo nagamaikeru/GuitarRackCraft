@@ -12,6 +12,7 @@
 // JNI in this path; :app calls into it as native C++.
 
 #include "launcher/WineHostProcess.h"
+#include "x11/X11NativeDisplay.h"
 #include "util/PeExports.h"
 #include "util/log.h"
 
@@ -209,6 +210,16 @@ Java_com_varcain_vsthost_NativeBridge_nativeStartInstaller(
              (int)g_installer->pid());
         return -1;
     }
+    // The logical UI display number is not necessarily the TCP display:
+    // the X11 server may bind another port when 6000+N is occupied.
+    const int actualPort = guitarrackcraft::withDisplayGetActualPort(displayNumber);
+    if (actualPort < 6000 || actualPort > 65535) {
+        LOGE("nativeStartInstaller: X11 listener unavailable for display=%d", (int)displayNumber);
+        return -3;
+    }
+    const int actualDisplay = actualPort - 6000;
+    LOGI("nativeStartInstaller: X11 logical=%d actual=%d port=%d",
+         (int)displayNumber, actualDisplay, actualPort);
     auto jstr = [&](jstring s) -> std::string {
         if (!s) return {};
         const char* c = env->GetStringUTFChars(s, nullptr);
@@ -303,7 +314,7 @@ Java_com_varcain_vsthost_NativeBridge_nativeStartInstaller(
         .pickerShmPath      = {},     // wine's builtin FileOpenDialog is fine
         .pluginPaths        = {},
         .extraArgs          = extraArgs,
-        .displayNumber      = static_cast<int>(displayNumber),
+        .displayNumber      = actualDisplay,
         .logSuffix          = "installer",  // → cache/vst_host_installer.log
     };
     auto proc = std::make_unique<WineHostProcess>(std::move(cfg));

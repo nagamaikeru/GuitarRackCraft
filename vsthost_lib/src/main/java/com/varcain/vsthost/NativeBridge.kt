@@ -23,7 +23,8 @@ object NativeBridge {
     /** Spawn `wine <exePath>` against [prefixPath] (a wineprefix dir, usually
      *  a one-shot clone of the base prefix) with the wizard rendering to
      *  the in-process X server's slot [displayNumber]. Returns the wine
-     *  child PID, or -1 on launch failure / installer already running.
+     *  child PID, -1 on launch failure / installer already running, or
+     *  -3 if the X11 listener is unavailable.
      *
      *  Wire-format mirrors [nativeRunWineboot] — the caller passes paths
      *  resolved from WineSetup.ensure(). The installer's wizard windows
@@ -101,6 +102,9 @@ object NativeBridge {
      *  for the editor size to be known. [nativeAttachSurfaceToX11Display]
      *  later hooks up EGL + on-screen rendering. */
     external fun nativeStartX11Server(displayNumber: Int, placeholderW: Int, placeholderH: Int)
+
+    /** Actual bound TCP port, or -1 until listen() has succeeded. */
+    external fun nativeGetX11ListeningPort(displayNumber: Int): Int
 
     external fun nativeAttachSurfaceToX11Display(
         displayNumber: Int,
