@@ -18,6 +18,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Full-flavor Application that eagerly runs VstHostSetup.ensureWineRoot()
@@ -34,6 +37,11 @@ import kotlinx.coroutines.launch
  */
 class VstHostApplication : Application() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val stagingStarted = AtomicBoolean(false)
+    private val staged = CompletableDeferred<Boolean>()
+
+    suspend fun awaitWineStaged(): Boolean = withTimeoutOrNull(180_000L) { staged.await() } == true
 
     override fun onCreate() {
         super.onCreate()
@@ -52,8 +60,10 @@ class VstHostApplication : Application() {
     }
 
     private fun stageWine() {
+        if (!stagingStarted.compareAndSet(false, true)) return
         Log.i(TAG, "VstHostApplication.onCreate — staging wine on background thread")
         scope.launch {
+            try {
             runCatching { MusicUpdates.cleanup(this@VstHostApplication) }
             val t0 = System.currentTimeMillis()
             val ok = VstHostSetup.ensureWineRoot(this@VstHostApplication)
@@ -79,6 +89,10 @@ class VstHostApplication : Application() {
                 runCatching { NativeEngine.getInstance().nativeRefreshPluginRegistry() }
             }
             Log.i(TAG, "VstHost background setup complete (${entries.size} VST(s))")
+            staged.complete(true)
+            } finally {
+                staged.complete(false)
+            }
         }
     }
 

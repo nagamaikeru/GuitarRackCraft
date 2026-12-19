@@ -6,6 +6,7 @@
 package com.varcain.guitarrackcraft.ui.vst
 
 import android.app.Application
+import com.varcain.guitarrackcraft.VstHostApplication
 import android.content.Context
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -126,6 +127,10 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
         Log.i(TAG, "install: starting '$displayName' id=$installerId template=$templatePath")
 
         watchJob = viewModelScope.launch {
+            if ((ctx as? VstHostApplication)?.awaitWineStaged() != true) {
+                bailOut("Wine initialization failed or timed out. Restart the app and try again.")
+                return@launch
+            }
             val cloneOk = withContext(Dispatchers.IO) { prepareTemplate(ctx, templatePath) }
             if (!cloneOk) {
                 bailOut("Installer setup failed: couldn't clone wineprefix.")
@@ -157,6 +162,10 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
         )
         _state.value = State.PREPARING
         watchJob = viewModelScope.launch {
+            if ((ctx as? VstHostApplication)?.awaitWineStaged() != true) {
+                bailOut("Wine initialization failed or timed out. Restart the app and try again.")
+                return@launch
+            }
             withContext(Dispatchers.IO) {
                 // CRITICAL: kill any wineserver still running on this prefix
                 // BEFORE applying seeds. wineserver caches the registry in
@@ -207,6 +216,10 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
         )
         _state.value = State.PREPARING
         watchJob = viewModelScope.launch {
+            if ((ctx as? VstHostApplication)?.awaitWineStaged() != true) {
+                bailOut("Wine initialization failed or timed out. Restart the app and try again.")
+                return@launch
+            }
             withContext(Dispatchers.IO) {
                 // Same wineserver-kill-then-reseed dance as launchExecutable —
                 // a running wineserver would stomp seeds on shutdown.
