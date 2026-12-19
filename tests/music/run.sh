@@ -30,3 +30,7 @@ ${CXX:-g++} -std=c++17 -Wall -Wextra -Werror -Ivsthost_lib/src/main/cpp tests/mu
 
 ${CXX:-g++} -std=c++17 -Wall -Wextra -Werror -Iapp/src/main/cpp tests/music/test_headphone.cpp -o "$tmp/test_headphone"
 "$tmp/test_headphone"
+
+# Installer bootstrap uses the real launcher against a local fake Wine binary.
+${CXX:-g++} -std=c++20 -pthread -Itests/music/stubs -Ivsthost_lib/src/main/cpp tests/music/test_installer_boot.cpp vsthost_lib/src/main/cpp/launcher/WineHostProcess.cpp -ldl -o "$tmp/test_installer_boot"
+"$tmp/test_installer_boot" "$tmp"
