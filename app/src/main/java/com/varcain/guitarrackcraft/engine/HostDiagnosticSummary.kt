@@ -12,11 +12,17 @@ internal object HostDiagnosticSummary {
     private const val TAIL=262144
     private const val MAX_FILES=12
     private const val MAX_EVENTS=96
+    private const val INSTALLER_HEAD=262144
+    private const val INSTALLER_TAIL=1835008
     private val filename=Regex("""vst_host(?:_v[A-Za-z0-9-]+|_installer)?\.log""")
     internal fun logKind(name: String): String? = when {
-        !filename.matches(name) -> null
         name=="vst_host_installer.log" -> "installer"
-        else -> "plugin_host"
+        name=="wineboot.log" -> "wineboot"
+        name=="rpcss.log" -> "rpcss"
+        name=="msi_install.log" -> "msi"
+        name=="turnip.log" -> "renderer"
+        filename.matches(name) -> "plugin_host"
+        else -> null
     }
     private val code=Regex("""\bcode=(?:0x)?([0-9a-fA-F]{1,8})\b""")
     private val tid=Regex("""\btid (?:0x)?([0-9a-fA-F]{1,8})\b""")
@@ -82,7 +88,8 @@ internal object HostDiagnosticSummary {
     }
     fun collect(cache: File,startedUnixMs: Long): JSONObject {
         val files=cache.listFiles { f -> f.isFile && logKind(f.name)!=null }
-            ?.sortedByDescending { it.lastModified() }.orEmpty()
+            ?.sortedWith(compareBy<File> { if(logKind(it.name)=="plugin_host") 1 else 0 }
+                .thenByDescending { it.lastModified() }).orEmpty()
         val summaries=JSONArray()
         for(file in files.take(MAX_FILES)) {
             val item=JSONObject().put("logKind",logKind(file.name))
@@ -91,8 +98,11 @@ internal object HostDiagnosticSummary {
             try {
                 RandomAccessFile(file,"r").use { f ->
                     val size=f.length()
-                    val headSize=minOf(size,HEAD.toLong()).toInt()
-                    val tailStart=maxOf(headSize.toLong(),size-TAIL)
+                    val installer=logKind(file.name)!="plugin_host"
+                    val headLimit=if(installer) INSTALLER_HEAD else HEAD
+                    val tailLimit=if(installer) INSTALLER_TAIL else TAIL
+                    val headSize=minOf(size,headLimit.toLong()).toInt()
+                    val tailStart=maxOf(headSize.toLong(),size-tailLimit)
                     val head=readPart(f,0,headSize,false)
                     val tail=readPart(f,tailStart,(size-tailStart).toInt(),tailStart>0)
                     val lines=if(tailStart==headSize.toLong() && tailStart>0 && size>headSize) {
@@ -100,6 +110,28 @@ internal object HostDiagnosticSummary {
                         readPart(f,0,size.toInt(),false)
                     } else head+tail
                     val parsed=lines.mapNotNull(::parse)
+                    if(installer) {
+                        val errors=lines.mapNotNull { InstallerLogSummary.parse(it,logKind(file.name).orEmpty()) }
+                        // Group repeated Wine errors, keeping the last distinct records.
+                        // No untrusted text (paths, arguments, arbitrary strings) is exported.
+                        val groups=errors.groupingBy { it }.eachCount()
+                        val details=JSONArray()
+                        for(e in errors.asReversed().distinct().take(MAX_EVENTS).asReversed()) {
+                            val row=JSONObject().put("severity",e.severity).put("channel",e.channel)
+                                .put("category",e.category).put("count",groups[e] ?: 0)
+                            e.function?.let { row.put("function",it) }
+                            e.systemModule?.let { row.put("systemModule",it) }
+                            e.code?.let { row.put("code",it) }
+                            details.put(row)
+                        }
+                        item.put("installerDiagnostics",JSONObject().put("matchedLines",errors.size)
+                            .put("errorLines",errors.count { it.severity=="err" })
+                            .put("warningLines",errors.count { it.severity=="warn" })
+                            .put("distinctEvents",groups.size)
+                            .put("omittedDistinctEvents",maxOf(0,groups.size-MAX_EVENTS))
+                            .put("categoryCounts",JSONObject(errors.groupingBy { it.category }.eachCount()))
+                            .put("events",details))
+                    }
                     val events=JSONArray()
                     for(e in parsed.takeLast(MAX_EVENTS)) {
                         val row=JSONObject().put("kind",e.kind)
@@ -111,7 +143,7 @@ internal object HostDiagnosticSummary {
                         events.put(row)
                     }
                     item.put("plugin",lines.mapNotNull(::pluginLabel).lastOrNull() ?: "unknown")
-                        .put("logBytes",size).put("sampledBytes",minOf(size,HEAD.toLong()+TAIL))
+                        .put("logBytes",size).put("sampledBytes",minOf(size,headLimit.toLong()+tailLimit))
                         .put("middleOmitted",tailStart>headSize)
                         .put("matchedEvents",parsed.size).put("omittedEvents",maxOf(0,parsed.size-MAX_EVENTS))
                         .put("counts",JSONObject(parsed.groupingBy { it.kind }.eachCount()))

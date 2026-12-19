@@ -2,6 +2,7 @@
 package com.varcain.guitarrackcraft.engine
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.Intent
 import android.os.Bundle
@@ -82,6 +83,19 @@ class DiagnosticsActivity : Activity() {
                 .setType("application/json").putExtra(Intent.EXTRA_TITLE,"GRC-diagnostics.json"),99)
         }
         action("Share Diagnostic Log") { share() }
+        if(File(cacheDir,"vst_host_installer.log").isFile) {
+            action("Save Wine Installer Log (raw)") {
+                AlertDialog.Builder(this)
+                    .setTitle("Save raw installer log?")
+                    .setMessage("The raw log may contain private file paths, installer arguments or other sensitive details. Save it locally and review it before sharing. Normal diagnostic export contains only structured error information.")
+                    .setNegativeButton("Cancel",null)
+                    .setPositiveButton("Save") { _,_ ->
+                        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT)
+                            .addCategory(Intent.CATEGORY_OPENABLE).setType("text/plain")
+                            .putExtra(Intent.EXTRA_TITLE,"GRC-wine-installer.txt"),100)
+                    }.show()
+            }
+        }
         action("Reset Statistics") { MusicDiagnostics.reset(); status.text="Statistics reset" }
         metrics=line()
         setContentView(ScrollView(this).apply { addView(content) })
@@ -109,8 +123,33 @@ class DiagnosticsActivity : Activity() {
     }
     override fun onActivityResult(request: Int,result: Int,data: Intent?) {
         super.onActivityResult(request,result,data)
-        if(request!=99 || result!=RESULT_OK) return
+        if(result!=RESULT_OK || request !in listOf(99,100)) return
         val uri=data?.data ?: return
+        if(request==100) {
+            background {
+                val file=File(cacheDir,"vst_host_installer.log")
+                // Explicit local export only. Keep very large logs bounded.
+                java.io.RandomAccessFile(file,"r").use { input ->
+                    requireNotNull(contentResolver.openOutputStream(uri,"wt")).buffered().use { output ->
+                        val limit=8L*1024*1024
+                        var remaining=minOf(input.length(),limit)
+                        if(input.length()>limit) {
+                            output.write("[Earlier log omitted; showing last 8 MiB]\n".toByteArray(Charsets.UTF_8))
+                            input.seek(input.length()-remaining)
+                        }
+                        val buf=ByteArray(8192)
+                        while(remaining>0) {
+                            val n=input.read(buf,0,minOf(remaining,buf.size.toLong()).toInt())
+                            if(n<=0) break
+                            output.write(buf,0,n)
+                            remaining-=n
+                        }
+                    }
+                }
+                runOnUiThread { if(!isDestroyed) status.text="Raw installer log saved" }
+            }
+            return
+        }
         background {
             requireNotNull(contentResolver.openOutputStream(uri,"wt")).bufferedWriter().use { it.write(MusicDiagnostics.export(cacheDir)) }
             runOnUiThread { if(!isDestroyed) status.text="Diagnostic log saved" }
