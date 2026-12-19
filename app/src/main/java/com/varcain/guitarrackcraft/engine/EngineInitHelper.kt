@@ -30,16 +30,19 @@ import java.io.File
 object EngineInitHelper {
 
     private const val TAG = "EngineInitHelper"
+    @Volatile var initialized = false
+        private set
 
     /**
      * Initialize the native engine with LV2 path, native lib dir, and files dir.
      * For playstore flavor, extracts plugin .so from PAD packs first.
      * Returns true if initialization succeeded.
      */
-    fun initEngine(
+    @Synchronized fun initEngine(
         context: Context,
         onExtractionProgress: ((extracted: Int, total: Int) -> Unit)? = null
     ): Boolean {
+        if (initialized) return true
         val engine = NativeEngine.getInstance()
         val lv2Dir = File(context.applicationContext.filesDir, "lv2")
         val lv2Path = lv2Dir.canonicalPath
@@ -60,6 +63,7 @@ object EngineInitHelper {
         // libs themselves load from nativeLibraryDir.
         engine.ensureX11LibsDir(context)
         val ok = engine.nativeInit()
+        initialized = ok
         if (!ok) {
             Log.e(TAG, "Failed to initialize native engine")
         } else {

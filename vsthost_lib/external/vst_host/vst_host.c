@@ -574,7 +574,7 @@ static VST_CALL intptr_t host_callback(AEffect* eff, int32_t opcode,
         case audioMasterIdle:          return 0;       /* (3) */
         case audioMasterWantMidi:      return 0;       /* (6) deprecated */
         case audioMasterGetTime:       return 0;       /* (7) no time info */
-        case audioMasterGetSampleRate: return 48000;   /* (16) */
+        case audioMasterGetSampleRate: return g_shm ? g_shm->music_sample_rate : 0;
         case audioMasterGetBlockSize:  return 512;     /* (17) */
         case audioMasterGetVendorString: {             /* (32) */
             if (ptr) strncpy((char*)ptr, "vstpoc", 64);
@@ -1050,7 +1050,7 @@ static void handle_state_request(VstpocShared* shm, AEffect* eff) {
  * Returns 1 on success. Crash recovery relies on the single global
  * g_pluginmain_jmp, so callers must not run two loads concurrently. */
 static int load_one_plugin(int slot, const char* dll_path) {
-    const int kSampleRate = 48000;
+    const int kSampleRate = (int)g_shm->music_sample_rate;
     const int kBlockSize  = 512;
 
     LOG("loading plugin[%d]: %s\n", slot, dll_path);
@@ -1221,6 +1221,7 @@ int main(int argc, char** argv) {
         const char* lt = getenv("VSTPOC_LOAD_ON_EDITOR_THREAD");
         g_load_on_editor_thread = (lt && *lt && *lt != '0');
     }
+    if (!shm || !shm->music_sample_rate) { LOG("Missing host sample rate\n"); return 1; }
     g_shm = shm;  /* editor threads poll stop_flag during option-2 load */
 
     if (!g_load_on_editor_thread) {

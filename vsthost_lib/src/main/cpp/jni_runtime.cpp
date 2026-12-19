@@ -12,6 +12,7 @@
 // JNI in this path; :app calls into it as native C++.
 
 #include "launcher/WineHostProcess.h"
+#include "x11/X11NativeDisplay.h"
 #include "util/PeExports.h"
 #include "util/log.h"
 
@@ -209,6 +210,16 @@ Java_com_varcain_vsthost_NativeBridge_nativeStartInstaller(
              (int)g_installer->pid());
         return -1;
     }
+    // The logical UI display number is not necessarily the TCP display:
+    // the X11 server may bind another port when 6000+N is occupied.
+    const int actualPort = guitarrackcraft::withDisplayGetActualPort(displayNumber);
+    if (actualPort < 6000 || actualPort > 65535) {
+        LOGE("nativeStartInstaller: X11 listener unavailable for display=%d", (int)displayNumber);
+        return -3;
+    }
+    const int actualDisplay = actualPort - 6000;
+    LOGI("nativeStartInstaller: X11 logical=%d actual=%d port=%d",
+         (int)displayNumber, actualDisplay, actualPort);
     auto jstr = [&](jstring s) -> std::string {
         if (!s) return {};
         const char* c = env->GetStringUTFChars(s, nullptr);
@@ -303,7 +314,7 @@ Java_com_varcain_vsthost_NativeBridge_nativeStartInstaller(
         .pickerShmPath      = {},     // wine's builtin FileOpenDialog is fine
         .pluginPaths        = {},
         .extraArgs          = extraArgs,
-        .displayNumber      = static_cast<int>(displayNumber),
+        .displayNumber      = actualDisplay,
         .logSuffix          = "installer",  // → cache/vst_host_installer.log
     };
     auto proc = std::make_unique<WineHostProcess>(std::move(cfg));
@@ -326,21 +337,9 @@ Java_com_varcain_vsthost_NativeBridge_nativeWaitInstaller(
     JNIEnv* /*env*/, jobject /*thiz*/, jint pid) {
     std::lock_guard<std::mutex> lock(installer_mutex);
     if (!g_installer || g_installer->pid() != pid) return -1;
-    int status = 0;
-    pid_t r = ::waitpid(g_installer->pid(), &status, WNOHANG);
-    if (r == 0) return -2;
-    if (r < 0) {
-        if (errno == ECHILD) {
-            g_installer.reset();
-            return -1;
-        }
-        return -2;
-    }
-    int exitCode = WIFEXITED(status) ? WEXITSTATUS(status)
-                 : WIFSIGNALED(status) ? (128 + WTERMSIG(status))
-                 : -1;
-    LOGI("nativeWaitInstaller: pid=%d exited code=%d (status=0x%x)",
-         pid, exitCode, status);
+    const int exitCode = g_installer->pollExitCode();
+    if (exitCode == -2) return -2;
+    LOGI("nativeWaitInstaller: pid=%d exited code=%d", pid, exitCode);
     g_installer.reset();
     return static_cast<jint>(exitCode);
 }

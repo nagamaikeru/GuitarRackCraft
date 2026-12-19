@@ -6,11 +6,13 @@
 package com.varcain.guitarrackcraft.ui.vst
 
 import android.app.Application
+import com.varcain.guitarrackcraft.VstHostApplication
 import android.content.Context
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.varcain.guitarrackcraft.engine.NativeEngine
+import com.varcain.guitarrackcraft.engine.MusicDiagnostics
 import com.varcain.vsthost.NativeBridge
 import com.varcain.vsthost.PeFlag
 import com.varcain.vsthost.util.deleteTreeNoFollow
@@ -101,6 +103,10 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
     private var watchJob: Job? = null
+    private var userCloseRequested = false
+
+    // Only fixed technical labels and numeric values go into the diagnostic export.
+    private fun installerStage(stage: String) = MusicDiagnostics.event("vst_installer", "stage=$stage")
 
     fun consumeError() { _errorMessage.value = null }
 
@@ -122,11 +128,21 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
             templatePrefixPath = templatePath,
             displayNumber = INSTALLER_DISPLAY_NUMBER,
         )
+        userCloseRequested = false
         _state.value = State.PREPARING
+        installerStage("preparing mode=${_session.value?.mode}")
         Log.i(TAG, "install: starting '$displayName' id=$installerId template=$templatePath")
 
         watchJob = viewModelScope.launch {
+            installerStage("waiting_for_staging")
+            if ((ctx as? VstHostApplication)?.awaitWineStaged() != true) {
+                installerStage("staging_unavailable")
+                bailOut("Wine initialization failed or timed out. Restart the app and try again.")
+                return@launch
+            }
+            installerStage("staging_ready")
             val cloneOk = withContext(Dispatchers.IO) { prepareTemplate(ctx, templatePath) }
+            installerStage("clone_complete ok=$cloneOk")
             if (!cloneOk) {
                 bailOut("Installer setup failed: couldn't clone wineprefix.")
                 return@launch
@@ -155,8 +171,17 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
             templatePrefixPath = exe.prefixPath,
             displayNumber = INSTALLER_DISPLAY_NUMBER,
         )
+        userCloseRequested = false
         _state.value = State.PREPARING
+        installerStage("preparing mode=${_session.value?.mode}")
         watchJob = viewModelScope.launch {
+            installerStage("waiting_for_staging")
+            if ((ctx as? VstHostApplication)?.awaitWineStaged() != true) {
+                installerStage("staging_unavailable")
+                bailOut("Wine initialization failed or timed out. Restart the app and try again.")
+                return@launch
+            }
+            installerStage("staging_ready")
             withContext(Dispatchers.IO) {
                 // CRITICAL: kill any wineserver still running on this prefix
                 // BEFORE applying seeds. wineserver caches the registry in
@@ -205,8 +230,17 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
             templatePrefixPath = env.prefixPath,
             displayNumber = INSTALLER_DISPLAY_NUMBER,
         )
+        userCloseRequested = false
         _state.value = State.PREPARING
+        installerStage("preparing mode=${_session.value?.mode}")
         watchJob = viewModelScope.launch {
+            installerStage("waiting_for_staging")
+            if ((ctx as? VstHostApplication)?.awaitWineStaged() != true) {
+                installerStage("staging_unavailable")
+                bailOut("Wine initialization failed or timed out. Restart the app and try again.")
+                return@launch
+            }
+            installerStage("staging_ready")
             withContext(Dispatchers.IO) {
                 // Same wineserver-kill-then-reseed dance as launchExecutable —
                 // a running wineserver would stomp seeds on shutdown.
@@ -222,14 +256,30 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
     /** Common spawn + wait + drain + discover + pick flow. Called by both
      *  installFromExe (after PREPARING) and launchExecutable (no PREPARING). */
     private suspend fun runWineSession(ctx: Context, exePath: String, prefixPath: String) {
+        installerStage("ensure_runtime")
         val setup = withContext(Dispatchers.IO) { WineSetup.ensure(ctx) }
+        installerStage("runtime_ready")
         // CRITICAL: bring up the X server on display 99 BEFORE forking
         // wine. Wine's winex11.drv calls XOpenDisplay at startup; if the
         // TCP port isn't listening yet it disables X11 rendering for
         // the lifetime of the subprocess.
-        withContext(Dispatchers.IO) {
+        val x11Port = withContext(Dispatchers.IO) {
             NativeBridge.nativeStartX11Server(INSTALLER_DISPLAY_NUMBER,
                                              INSTALLER_SCREEN_W, INSTALLER_SCREEN_H)
+            var port = NativeBridge.nativeGetX11ListeningPort(INSTALLER_DISPLAY_NUMBER)
+            // A failed listener can leave a display object marked running.
+            // No installer or surface has been started yet: recreate once.
+            if (port !in 6000..65535) {
+                installerStage("x11_listener_retry port=$port")
+                NativeBridge.nativeDetachAndDestroyX11Display(INSTALLER_DISPLAY_NUMBER)
+                NativeBridge.nativeStartX11Server(INSTALLER_DISPLAY_NUMBER,
+                                                 INSTALLER_SCREEN_W, INSTALLER_SCREEN_H)
+                port = NativeBridge.nativeGetX11ListeningPort(INSTALLER_DISPLAY_NUMBER)
+            }
+            if (port !in 6000..65535) {
+                NativeBridge.nativeDetachAndDestroyX11Display(INSTALLER_DISPLAY_NUMBER)
+                return@withContext -1
+            }
             NativeBridge.nativeSetX11PluginSize(INSTALLER_DISPLAY_NUMBER,
                                                INSTALLER_SCREEN_W, INSTALLER_SCREEN_H)
             // Freeze the framebuffer at INSTALLER_SCREEN_W×INSTALLER_SCREEN_H —
@@ -238,7 +288,14 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
             // shrinks the framebuffer to wizard size, and the wizard
             // renders into a tiny letterboxed region.
             NativeBridge.nativeSetX11FramebufferFrozen(INSTALLER_DISPLAY_NUMBER, true)
+            port
         }
+        installerStage("x11_listener port=$x11Port expectedPort=${6000+INSTALLER_DISPLAY_NUMBER}")
+        if (x11Port !in 6000..65535) {
+            bailOut("Wine installer display could not start. Check diagnostics.", discardPrefix = false)
+            return
+        }
+        installerStage("native_launch")
         val pid = withContext(Dispatchers.IO) {
             NativeBridge.nativeStartInstaller(
                 exePath = exePath,
@@ -251,29 +308,41 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
                 cacheDir = ctx.cacheDir.absolutePath,
             )
         }
+        installerStage("native_launch_result ok=${pid > 0} code=${if(pid > 0) 0 else pid}")
         if (pid <= 0) {
-            bailOut("Failed to launch wine (returned $pid). Check vst_host_installer.log.")
+            val reason = if(pid == -3) "Wine installer display listener became unavailable."
+                else "Failed to launch wine (returned $pid). Check diagnostics."
+            bailOut(reason, discardPrefix = false)
             return
         }
         _session.value = _session.value?.copy(winePid = pid)
         _state.value = State.RUNNING
         Log.i(TAG, "session: wine pid=$pid running '$exePath'")
 
-        // Poll until wine exits.
+        // -2 is running; -1 is unknown/lost child, not successful completion.
+        var exitCode: Int
         while (true) {
             val r = withContext(Dispatchers.IO) { NativeBridge.nativeWaitInstaller(pid) }
             if (r == -2) {
                 delay(500)
                 continue
             }
+            exitCode = r
             Log.i(TAG, "session: wine exited code=$r")
             break
         }
+        installerStage("native_exit code=$exitCode userClose=$userCloseRequested")
+        if (exitCode < 0 && !userCloseRequested) {
+            bailOut("Wine installer exit status unavailable. The installation files were kept for investigation.", discardPrefix = false)
+            return
+        }
 
         _state.value = State.DRAINING
+        installerStage("draining")
         delay(2_000)  // let wineserver write its last registry entries
 
         _state.value = State.DISCOVERING
+        installerStage("discovering")
         val session = _session.value ?: run { reset(); return }
         val found = withContext(Dispatchers.IO) {
             // LAUNCH: filter against VSTs ALREADY registered for this prefix
@@ -289,15 +358,20 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
             discoverItems(session.templatePrefixPath, session.mode, alreadyRegistered)
         }
         _discovered.value = found
+        installerStage("discovery_complete candidates=${found.size} vst=${found.count { !it.isExecutable }}")
         if (found.isEmpty()) {
             // INSTALL: nothing got installed (bail). LAUNCH: no NEW VSTs after the
             // manager run — that's fine, user just closed the manager without
             // installing anything new. Reset silently.
             if (session.mode == Mode.INSTALL) {
-                bailOut("Installer finished but no VST DLLs were found in the prefix.")
+                val reason = if (exitCode != 0) "Wine installer exited with code $exitCode and no VSTs were found."
+                    else "Installer finished but no VST DLLs were found in the prefix."
+                bailOut("$reason Installation files were kept for investigation.", discardPrefix = false)
             } else {
                 Log.i(TAG, "launch: no new VSTs found after manager run; resetting")
-                reset()
+                if (exitCode != 0 && !userCloseRequested) {
+                    bailOut("Wine exited with code $exitCode and no new VSTs were found.", discardPrefix = false)
+                } else reset()
             }
             return
         }
@@ -478,10 +552,12 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
     fun cancel() {
         val s = _session.value ?: return
         val currentState = _state.value
+        installerStage("user_cancel mode=${s.mode} state=$currentState")
         Log.i(TAG, "cancel: pid=${s.winePid} mode=${s.mode} state=$currentState")
         when {
             s.mode == Mode.LAUNCH && currentState == State.RUNNING -> {
                 // Ask wine to exit; runWineSession's poll loop handles the rest.
+                userCloseRequested = true
                 if (s.winePid > 0) {
                     viewModelScope.launch(Dispatchers.IO) {
                         NativeBridge.nativeKillInstaller(s.winePid)
@@ -510,11 +586,12 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun bailOut(reason: String) {
+    private fun bailOut(reason: String, discardPrefix: Boolean = true) {
+        installerStage("failed preservePrefix=${!discardPrefix}")
         Log.e(TAG, "session: $reason")
         _errorMessage.value = reason
         val s = _session.value
-        if (s != null && s.mode == Mode.INSTALL) {
+        if (s != null && s.mode == Mode.INSTALL && discardPrefix) {
             viewModelScope.launch(Dispatchers.IO) {
                 File(s.templatePrefixPath).deleteTreeNoFollow()
             }

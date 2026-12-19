@@ -7,15 +7,21 @@ package com.varcain.guitarrackcraft
 
 import android.app.Application
 import android.util.Log
+import com.varcain.guitarrackcraft.engine.LegacyMigrationGate
 import com.varcain.guitarrackcraft.engine.NativeEngine
+import com.varcain.guitarrackcraft.engine.MusicDiagnostics
 import com.varcain.guitarrackcraft.engine.RendererPreferenceManager
 import com.varcain.guitarrackcraft.engine.WineEnvFile
 import com.varcain.guitarrackcraft.ui.vst.VstHostSetup
 import com.varcain.guitarrackcraft.ui.vst.VstRegistry
+import com.varcain.guitarrackcraft.update.MusicUpdates
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Full-flavor Application that eagerly runs VstHostSetup.ensureWineRoot()
@@ -33,6 +39,11 @@ import kotlinx.coroutines.launch
 class VstHostApplication : Application() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val stagingStarted = AtomicBoolean(false)
+    private val staged = CompletableDeferred<Boolean>()
+
+    suspend fun awaitWineStaged(): Boolean = withTimeoutOrNull(180_000L) { staged.await() } == true
+
     override fun onCreate() {
         super.onCreate()
         // VstHostApplication.onCreate fires in EVERY process that this app
@@ -45,11 +56,24 @@ class VstHostApplication : Application() {
             Log.i(TAG, "VstHostApplication.onCreate skipping setup in non-main process: $procName")
             return
         }
+        MusicDiagnostics.startAutomatically(this)
+        if (LegacyMigrationGate.needsDecision(this)) {
+            MusicDiagnostics.event("wine_staging","stage=migration_pending")
+            LegacyMigrationGate.onReady = ::stageWine
+        } else stageWine()
+    }
+
+    private fun stageWine() {
+        if (!stagingStarted.compareAndSet(false, true)) return
+        MusicDiagnostics.event("wine_staging","stage=started")
         Log.i(TAG, "VstHostApplication.onCreate — staging wine on background thread")
         scope.launch {
+            try {
+            runCatching { MusicUpdates.cleanup(this@VstHostApplication) }
             val t0 = System.currentTimeMillis()
             val ok = VstHostSetup.ensureWineRoot(this@VstHostApplication)
             Log.i(TAG, "ensureWineRoot ok=$ok in ${System.currentTimeMillis() - t0} ms")
+            MusicDiagnostics.event("wine_staging","stage=runtime_ready ok=$ok")
             if (!ok) return@launch
             // Sync the chosen plugin-editor renderer into cache/wine_env.txt BEFORE
             // any plugin can be activated (the wine subprocess is forked at
@@ -71,6 +95,11 @@ class VstHostApplication : Application() {
                 runCatching { NativeEngine.getInstance().nativeRefreshPluginRegistry() }
             }
             Log.i(TAG, "VstHost background setup complete (${entries.size} VST(s))")
+            MusicDiagnostics.event("wine_staging","stage=complete pluginCount=${entries.size}")
+            staged.complete(true)
+            } finally {
+                if(staged.complete(false)) MusicDiagnostics.event("wine_staging","stage=failed")
+            }
         }
     }
 

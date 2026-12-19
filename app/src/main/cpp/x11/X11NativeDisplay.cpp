@@ -687,7 +687,7 @@ struct X11NativeDisplay::Impl {
                 auto colon = pkg.find(':');
                 if (colon != std::string::npos) pkg.resize(colon);
             }
-            if (pkg.empty()) pkg = "com.varcain.guitarrackcraft";
+            if (pkg.empty()) pkg = "com.varcain.guitarrackcraft.musicstereo";
             return "/data/data/" + pkg + "/cache/x11_focus_mode.txt";
         }();
         uint32_t v = 0;
@@ -6177,6 +6177,7 @@ struct X11NativeDisplay::Impl {
             }
             }).detach();   // end of per-connection std::thread lambda
         }                  // end of accept loop
+        listening_ = false;
         if (serverFd >= 0) {
             close(serverFd);
             serverFd = -1;
@@ -6320,7 +6321,9 @@ X11NativeDisplay::~X11NativeDisplay() {
  * SurfaceView aspect can be chosen correctly from the start (changing it
  * later crashes the Adreno EGL driver). */
 int X11NativeDisplay::getActualPort() const {
-    return impl_->actualPort_;
+    // A successful bind alone does not mean listen() succeeded. The
+    // listening flag publishes the port only after the listener is ready.
+    return impl_->listening_.load() ? impl_->actualPort_ : -1;
 }
 
 bool X11NativeDisplay::startServer(int placeholderW, int placeholderH, bool wineHost) {

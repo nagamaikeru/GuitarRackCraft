@@ -23,6 +23,7 @@
 #include "RingBuffer.h"
 #include <atomic>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -31,8 +32,7 @@ namespace guitarrackcraft {
 /**
  * Records raw input (mono) and processed output (stereo) simultaneously.
  *
- * feedAudio() is called from the real-time audio callback — it only writes to
- * lock-free ring buffers. A background writer thread drains the rings and
+ * The music renderer feeds the ring buffers. A background writer thread drains them and
  * streams PCM data to two WAV files (16-bit).
  */
 class AudioRecorder {
@@ -46,8 +46,7 @@ public:
     double getDurationSec() const;
 
     /**
-     * Feed audio data from the real-time callback.
-     * Must be lock-free: only writes to ring buffers.
+     * Feed the paired buffers from the music render worker.
      */
     void feedAudio(const float* rawMono, const float* processedL, const float* processedR, int32_t numFrames);
 
@@ -55,7 +54,8 @@ private:
     std::atomic<bool> recording_{false};
     std::atomic<bool> writerRunning_{false};
     std::atomic<size_t> totalRawFrames_{0};
-    float sampleRate_{48000.0f};
+    std::atomic<float> sampleRate_{48000.0f};
+    std::mutex lifecycleMutex_;
 
     RingBuffer rawRing_;
     RingBuffer processedRing_;

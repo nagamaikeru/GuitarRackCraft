@@ -42,11 +42,14 @@ public:
 
     void process(const float* const* inputs, float* const* outputs, uint32_t numFrames);
 
+    bool configureMusic(float sampleRate, uint32_t frames);
+    bool processMusic(const float* const* in, float* const* out, uint32_t n);
     void setSampleRate(float sampleRate, uint32_t bufferSize = 0);
     void activate();
     void deactivate();
 
     size_t getSize() const;
+    bool tryGetUnderruns(int32_t& result) const;
     IPlugin* getPlugin(int index);
 
     void setParameter(int pluginIndex, uint32_t portIndex, float value);

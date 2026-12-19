@@ -243,6 +243,17 @@ public:
      * without it, the displayed CPU% misses VST work entirely.
      */
     virtual int getSubprocessPid() const { return -1; }
+    // Called only by the buffered music render worker. A Wine guest can wait
+    // for a complete processed block without tying up the hardware callback.
+    virtual bool processMusic(const float* const* in, float* const* out, uint32_t n) {
+        process(in, out, n);
+        return true;
+    }
+    virtual bool configureMusic(float rate, uint32_t frames) {
+        activate(rate, frames);
+        return true;
+    }
+
 };
 
 } // namespace guitarrackcraft

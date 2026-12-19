@@ -111,6 +111,11 @@ object VstHostSetup {
             WineSetup.seedCommonControlsManifests(prefix)
             WineSetup.seedProgramFilesDirs(prefix)
             WineSetup.installUiHostStub(context, prefix)
+            // Stage private SOFA files for newly imported and existing SPARTA prefixes.
+            if (VstRegistry.read(context).any { it.uuid == uuid && SofaLibrary.isSparta(it) }) {
+                runCatching { SofaLibrary.syncPrefix(context, prefix) }
+                    .onFailure { Log.e(TAG, "SOFA library staging failed", it) }
+            }
             stamp.writeText(System.currentTimeMillis().toString())
             true
         } catch (t: Throwable) {

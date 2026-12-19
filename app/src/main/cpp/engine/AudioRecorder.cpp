@@ -38,6 +38,7 @@ AudioRecorder::~AudioRecorder() {
 }
 
 bool AudioRecorder::startRecording(const std::string& rawPath, const std::string& processedPath, float sampleRate) {
+    std::lock_guard lock(lifecycleMutex_);
     if (recording_.load()) {
         LOGE("Already recording");
         return false;
@@ -80,6 +81,7 @@ bool AudioRecorder::startRecording(const std::string& rawPath, const std::string
 }
 
 void AudioRecorder::stopRecording() {
+    std::lock_guard lock(lifecycleMutex_);
     if (!recording_.load()) return;
 
     recording_.store(false);
@@ -115,7 +117,8 @@ double AudioRecorder::getDurationSec() const {
 }
 
 void AudioRecorder::feedAudio(const float* rawMono, const float* processedL, const float* processedR, int32_t numFrames) {
-    if (!recording_.load(std::memory_order_relaxed)) return;
+    std::unique_lock lock(lifecycleMutex_, std::try_to_lock);
+    if (!lock || !recording_.load(std::memory_order_relaxed)) return;
 
     // Write raw mono
     rawRing_.write(rawMono, static_cast<size_t>(numFrames));

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -70,6 +72,8 @@ public:
      *  out of the live rack path. */
     bool bootstrapServices();
     bool waitFor(int timeoutMs);
+    // Nonblocking installer poll. Retire a reaped PID before destruction.
+    int pollExitCode();
     void killHard();
     bool isRunning() const { return pid_ > 0; }
     pid_t pid() const { return pid_; }
@@ -108,6 +112,8 @@ private:
     // Stored as void* because we dlsym the API rather than link directly —
     // minSdk is 27 so we can't reference the symbols at build time.
     void* perfHintSession_ = nullptr;
-    std::atomic<bool> watchdogRunning_{false};
+    std::mutex watchdogMutex_;
+    std::condition_variable watchdogCondition_;
+    bool watchdogRunning_ = false;
     std::thread watchdogThread_;
 };
