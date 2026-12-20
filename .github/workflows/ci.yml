@@ -25,8 +25,9 @@ name: CI
 
 on:
   push:
-    branches: [music-stereo, music-stability]
+    branches: [hpl-current-compare]
     paths:
+      - 'app/build.gradle.kts'
       - 'MusicStereo.patch'
       - '3rd_party/patches/**'
       - 'app/src/**'
@@ -183,7 +184,7 @@ jobs:
         run: ./build.sh stage
 
       - name: Build full debug APK
-        run: ./gradlew assembleFullDebug testFullDebugUnitTest
+        run: ./gradlew assembleFullDebug testFullDebugUnitTest -PgrcVersionCode=127 -PgrcVersionName=0.2.26-compare
 
       # Fails on Windows PE files packaged under lib/ as .so - what antivirus
       # engines flagged in the full APK.
@@ -193,7 +194,7 @@ jobs:
       - name: Upload full debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: MusicStereo-APK-${{ github.sha }}
+          name: GRC-Current-Compare-${{ github.sha }}
           path: app/build/outputs/apk/full/debug/*.apk
           if-no-files-found: error
           retention-days: 90
