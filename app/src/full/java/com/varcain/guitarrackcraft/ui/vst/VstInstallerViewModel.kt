@@ -263,23 +263,9 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
         // wine. Wine's winex11.drv calls XOpenDisplay at startup; if the
         // TCP port isn't listening yet it disables X11 rendering for
         // the lifetime of the subprocess.
-        val x11Port = withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             NativeBridge.nativeStartX11Server(INSTALLER_DISPLAY_NUMBER,
                                              INSTALLER_SCREEN_W, INSTALLER_SCREEN_H)
-            var port = NativeBridge.nativeGetX11ListeningPort(INSTALLER_DISPLAY_NUMBER)
-            // A failed listener can leave a display object marked running.
-            // No installer or surface has been started yet: recreate once.
-            if (port !in 6000..65535) {
-                installerStage("x11_listener_retry port=$port")
-                NativeBridge.nativeDetachAndDestroyX11Display(INSTALLER_DISPLAY_NUMBER)
-                NativeBridge.nativeStartX11Server(INSTALLER_DISPLAY_NUMBER,
-                                                 INSTALLER_SCREEN_W, INSTALLER_SCREEN_H)
-                port = NativeBridge.nativeGetX11ListeningPort(INSTALLER_DISPLAY_NUMBER)
-            }
-            if (port !in 6000..65535) {
-                NativeBridge.nativeDetachAndDestroyX11Display(INSTALLER_DISPLAY_NUMBER)
-                return@withContext -1
-            }
             NativeBridge.nativeSetX11PluginSize(INSTALLER_DISPLAY_NUMBER,
                                                INSTALLER_SCREEN_W, INSTALLER_SCREEN_H)
             // Freeze the framebuffer at INSTALLER_SCREEN_W×INSTALLER_SCREEN_H —
@@ -288,13 +274,10 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
             // shrinks the framebuffer to wizard size, and the wizard
             // renders into a tiny letterboxed region.
             NativeBridge.nativeSetX11FramebufferFrozen(INSTALLER_DISPLAY_NUMBER, true)
-            port
         }
+        // Observe the listener without changing the known-good display lifecycle.
+        val x11Port = withContext(Dispatchers.IO) { NativeBridge.nativeGetX11ListeningPort(INSTALLER_DISPLAY_NUMBER) }
         installerStage("x11_listener port=$x11Port expectedPort=${6000+INSTALLER_DISPLAY_NUMBER}")
-        if (x11Port !in 6000..65535) {
-            bailOut("Wine installer display could not start. Check diagnostics.", discardPrefix = false)
-            return
-        }
         installerStage("native_launch")
         val pid = withContext(Dispatchers.IO) {
             NativeBridge.nativeStartInstaller(
@@ -310,9 +293,7 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
         }
         installerStage("native_launch_result ok=${pid > 0} code=${if(pid > 0) 0 else pid}")
         if (pid <= 0) {
-            val reason = if(pid == -3) "Wine installer display listener became unavailable."
-                else "Failed to launch wine (returned $pid). Check diagnostics."
-            bailOut(reason, discardPrefix = false)
+            bailOut("Failed to launch wine (returned $pid). Check diagnostics.", discardPrefix = false)
             return
         }
         _session.value = _session.value?.copy(winePid = pid)
@@ -332,10 +313,8 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
             break
         }
         installerStage("native_exit code=$exitCode userClose=$userCloseRequested")
-        if (exitCode < 0 && !userCloseRequested) {
-            bailOut("Wine installer exit status unavailable. The installation files were kept for investigation.", discardPrefix = false)
-            return
-        }
+        // As in the working installer, discovery decides whether files were produced,
+        // even if Wine's exit status is unavailable. Preserve the exit code in diagnostics.
 
         _state.value = State.DRAINING
         installerStage("draining")

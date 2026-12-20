@@ -33,12 +33,12 @@ int main(int argc, char** argv) {
    if(expectRpc) {std::ifstream f(prefix/"rpc-called"); std::string d; f>>d; assert(d=="127.0.0.1:99");}
    std::cout<<name<<" OK\n";
  };
- test("installer_failure","installer",true,1,false,true);
+ test("installer_failure","installer",true,1,false,false);
  test("missing_rpc","installer",false,1,false,false);
  test("plugin_failure","p1",true,1,false,false);
  test("normal_success","installer",true,0,true,true);
- // The real launch must use the same display as the boot subprocess,
- // even when a stale env override points elsewhere.
+ // The 11/30 launcher honors the developer environment file on actual
+ // installer launch. Boot services retain their own display configuration.
  std::ofstream(root/"cache/wine_env.txt")<<"DISPLAY=127.0.0.1:777\n";
  auto prefix=root/"normal_success";
  auto exe=prefix/"installer.exe";
@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
  }
  assert(code==0);
  std::ifstream f(prefix/"installer-display"); std::string d; f>>d;
- assert(d=="127.0.0.1:99");
+ assert(d=="127.0.0.1:777");
+ assert(process.pid()==-1);
  std::cout<<"installer_display OK\n";
 }

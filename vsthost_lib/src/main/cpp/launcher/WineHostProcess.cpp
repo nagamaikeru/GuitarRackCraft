@@ -733,19 +733,8 @@ bool WineHostProcess::bootServicesIfNeeded() {
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     LOGI("WineHostProcess: wineboot exited code=%d (status=0x%x)", code, status);
     if (code != 0) {
-        LOGE("WineHostProcess: wineboot failed; will retry on next launch");
-        // Installer prefixes are already manually seeded by WineSetup.
-        // In this minimal runtime wineboot can fail (wine.inf is deliberately
-        // absent); do not skip the explicit RpcSs launch in that case.
-        // Keep the original behavior for audio/plugin-host processes.
-        if (cfg_.logSuffix != "installer" || code < 0) return false;
-        const std::string rpcss = cfg_.winePrefix +
-            "/drive_c/windows/system32/rpcss.exe";
-        if (::access(rpcss.c_str(), R_OK) != 0) {
-            LOGE("WineHostProcess: installer RpcSs fallback unavailable");
-            return false;
-        }
-        LOGW("WineHostProcess: trying installer RpcSs despite wineboot code=%d", code);
+        LOGE("WineHostProcess: wineboot failed; will retry next plugin launch");
+        return false;
     }
 
     /* vstpoc 2026-06-15: wineboot just wrote PROCESSOR_ARCHITECTURE to
@@ -761,7 +750,7 @@ bool WineHostProcess::bootServicesIfNeeded() {
      * wineserver wineboot just started (an offline system.reg edit would lose to
      * the in-memory copy). Only this Environment value changes; the
      * SystemCpuInformation API is untouched, so plugin rendering is unaffected. */
-    if (code == 0) {
+    {
         pid_t gp = ::fork();
         if (gp == 0) {
             int nfd = ::open("/dev/null", O_WRONLY);
@@ -814,9 +803,6 @@ bool WineHostProcess::bootServicesIfNeeded() {
             if (lfd >= 0) { ::dup2(lfd, 1); ::dup2(lfd, 2); if (lfd > 2) ::close(lfd); }
             setupWineEnvChild(cfg_);
             ::setenv("WINEDEBUG", "-all,err+all", 1);
-            if (code != 0) {
-                std::fprintf(stderr, "[launcher] wineboot failed code=%d; attempting RpcSs fallback\n", code);
-            }
             std::string rpcss = cfg_.winePrefix +
                 "/drive_c/windows/system32/rpcss.exe";
             std::vector<std::string> a = { cfg_.wineBinary, rpcss };
@@ -834,9 +820,6 @@ bool WineHostProcess::bootServicesIfNeeded() {
         }
     }
 
-    // A partial installer bootstrap must not leave a success marker:
-    // a future launch should retry wineboot, even if RpcSs helped this time.
-    if (code != 0) return false;
     /* Mark the prefix as booted. Non-fatal if the touch fails. */
     int sfd = ::open(sentinel.c_str(), O_WRONLY | O_CREAT, 0644);
     if (sfd >= 0) ::close(sfd);
@@ -1413,15 +1396,6 @@ bool WineHostProcess::start() {
          * (creates a GDI object per level). The earlier call (post-DISPLAY) covers
          * vars read before this point; this one wins for everything. */
         vstpocApplyEnvFile(cfg_.cacheDir);
-        // Installer display belongs to the current in-process X11 server.
-        // Match the service bootstrap's DISPLAY (set after env overrides).
-        // A stale developer DISPLAY override must not send this wizard to
-        // another display. Plugin-editor overrides remain unchanged.
-        if (cfg_.logSuffix == "installer") {
-            char displayBuf[64];
-            std::snprintf(displayBuf, sizeof(displayBuf), "127.0.0.1:%d", cfg_.displayNumber);
-            ::setenv("DISPLAY", displayBuf, 1);
-        }
 
         // vstpoc 2026-05-24 (Fix A.1 — priority-inversion mitigation):
         // Reverted from nice=-10 to nice=0. Bionic does NOT implement
