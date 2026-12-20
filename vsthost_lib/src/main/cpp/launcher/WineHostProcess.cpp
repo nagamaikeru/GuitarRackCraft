@@ -1306,7 +1306,7 @@ bool WineHostProcess::start() {
             // help but explodes log size (every registry hit), so leave it
             // off; flip on temporarily when version-spoof tuning is needed.
             ::setenv("WINEDEBUG",
-                     "-all,err+all,trace+loaddll,trace+module,trace+ver", 1);
+                     "-all,err+all,trace+loaddll,trace+module,trace+ver,trace+x11drv,trace+x11settings", 1);
         } else {
             /* Build-time toggle for submenu / X11 driver tracing. Enable
              * temporarily when diagnosing menu-related bugs; flip back to
@@ -1396,6 +1396,13 @@ bool WineHostProcess::start() {
          * (creates a GDI object per level). The earlier call (post-DISPLAY) covers
          * vars read before this point; this one wins for everything. */
         vstpocApplyEnvFile(cfg_.cacheDir);
+        if (cfg_.logSuffix == "installer") {
+            char expectedDisplay[64];
+            std::snprintf(expectedDisplay, sizeof(expectedDisplay), "127.0.0.1:%d", cfg_.displayNumber);
+            const char* display = ::getenv("DISPLAY");
+            std::fprintf(stderr, "[launcher] installer DISPLAY matches expected=%d\n",
+                         display && std::strcmp(display, expectedDisplay) == 0 ? 1 : 0);
+        }
 
         // vstpoc 2026-05-24 (Fix A.1 — priority-inversion mitigation):
         // Reverted from nice=-10 to nice=0. Bionic does NOT implement

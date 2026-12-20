@@ -164,27 +164,7 @@ object WineSetup {
         // Keeping wine.inf out of share/wine also makes the lazy prefix-update
         // path a no-op, the behavior the working baseline relied on.
         File(wineRoot, "share/wine/wine.inf").delete()
-        seedWinePrefix(winePrefix)
-        seedSystem32(wineRoot, winePrefix)
-        seedUserFolders(ctx, winePrefix)
-        seedFonts(ctx, winePrefix)
-        seedCommonControlsManifests(winePrefix)
-        seedRpcSsService(winePrefix)
-        seedCryptoProviders(winePrefix)
-        seedCryptoProvidersFull(ctx, winePrefix)  // full CSP set incl. 32-bit (Wow6432Node) Enhanced RSA+AES — 32-bit installers' SHA256 CryptAcquireContext
-        seedCryptoOids(ctx, winePrefix)  // Cryptography\OID function table (SHA256 catalog verify) for signature-checking installers
-        seedWinTrust(ctx, winePrefix)    // wintrust trust providers + root certs (WinVerifyTrust on signed catalogs / drivers)
-        seedComClasses(winePrefix)
-        seedWicDecoders(winePrefix)    // WIC PNG/JPEG/etc. decoders → plugin skins decode (6505Red white editor)
-        seedWicMetadataReaders(winePrefix)  // WIC PNG metadata chunk readers → plugins reading PNG metadata don't crash (6505Red)
-        seedWicFactory(winePrefix)  // WICImagingFactory CLSID → plugins that CoCreateInstance it don't crash (The Anvil)
-        seedWicPatterns(winePrefix)  // decoder magic-byte Patterns → CreateDecoderFromStream works (The Anvil amp art)
-        seedWicPixelFormats(winePrefix)  // WIC pixel formats → IWICFormatConverter works → D2D draws decoded images (The Anvil)
-        seedWow64ClassesLink(winePrefix)  // REG_LINK so 32-bit plugins can SEE the Wow6432Node\Classes seeds above
-        seedWow64Emulator(winePrefix)  // wine 11.x: point ARM64EC/wow64 at FEX
-        seedDisableCrashDialog(winePrefix)  // no winedbg popup on subprocess crashes
-        seedOleMarshalers(ctx, winePrefix)  // ole32 PSFactory + OLE/DCOM interface proxy-stubs (IRemUnknown etc.) for cross-process COM (iLok install)
-        seedFontReplacements(winePrefix)  // dwrite family aliases (CEF FontCache CHECK)
+        seedBasePrefix(ctx, wineRoot, winePrefix)
         /* Also seed every existing wineprefix_template_<id> dir (installer
          * mode plugins like X50II clone from their own template, not from
          * the base prefix — without this, the RpcSs registration only
@@ -237,6 +217,53 @@ object WineSetup {
             wineDllPath = File(wineRoot, "lib/wine/aarch64-windows"),
             nativeLibraryDir = nativeLibDir,
         )
+    }
+
+    /** Shared clean-prefix seeds; keep the standalone installer environment
+     * identical to the main base prefix on a fresh installation. */
+    private fun seedBasePrefix(ctx: Context, wineRoot: File, winePrefix: File) {
+        seedWinePrefix(winePrefix)
+        seedSystem32(wineRoot, winePrefix)
+        seedUserFolders(ctx, winePrefix)
+        seedFonts(ctx, winePrefix)
+        seedCommonControlsManifests(winePrefix)
+        seedRpcSsService(winePrefix)
+        seedCryptoProviders(winePrefix)
+        seedCryptoProvidersFull(ctx, winePrefix)  // full CSP set incl. 32-bit (Wow6432Node) Enhanced RSA+AES — 32-bit installers' SHA256 CryptAcquireContext
+        seedCryptoOids(ctx, winePrefix)  // Cryptography\OID function table (SHA256 catalog verify) for signature-checking installers
+        seedWinTrust(ctx, winePrefix)    // wintrust trust providers + root certs (WinVerifyTrust on signed catalogs / drivers)
+        seedComClasses(winePrefix)
+        seedWicDecoders(winePrefix)    // WIC PNG/JPEG/etc. decoders → plugin skins decode (6505Red white editor)
+        seedWicMetadataReaders(winePrefix)  // WIC PNG metadata chunk readers → plugins reading PNG metadata don't crash (6505Red)
+        seedWicFactory(winePrefix)  // WICImagingFactory CLSID → plugins that CoCreateInstance it don't crash (The Anvil)
+        seedWicPatterns(winePrefix)  // decoder magic-byte Patterns → CreateDecoderFromStream works (The Anvil amp art)
+        seedWicPixelFormats(winePrefix)  // WIC pixel formats → IWICFormatConverter works → D2D draws decoded images (The Anvil)
+        seedWow64ClassesLink(winePrefix)  // REG_LINK so 32-bit plugins can SEE the Wow6432Node\Classes seeds above
+        seedWow64Emulator(winePrefix)  // wine 11.x: point ARM64EC/wow64 at FEX
+        seedDisableCrashDialog(winePrefix)  // no winedbg popup on subprocess crashes
+        seedOleMarshalers(ctx, winePrefix)  // ole32 PSFactory + OLE/DCOM interface proxy-stubs (IRemUnknown etc.) for cross-process COM (iLok install)
+        seedFontReplacements(winePrefix)  // dwrite family aliases (CEF FontCache CHECK)
+    }
+
+    /**
+     * New EXE installs must not inherit a previously booted or migrated base
+     * prefix's registry, service markers or stale Windows files. Create a
+     * separate, freshly seeded prefix, without resetting any user environment.
+     * Existing VST and executable prefixes continue to use their own data.
+     */
+    fun seedFreshInstallerPrefix(ctx: Context, prefix: File) = synchronized(ensureLock) {
+        val filesDir = ctx.filesDir
+        require(prefix.parentFile?.canonicalFile == filesDir.canonicalFile &&
+            prefix.name.startsWith("wineprefix_installer_")) { "Invalid installer prefix" }
+        check(!prefix.exists()) { "Installer prefix already exists" }
+        val wineRoot = File(filesDir, "wine")
+        val expected = ctx.applicationInfo.nativeLibraryDir
+        val readyMarker = File(wineRoot, READY_MARKER)
+        if (!readyMarker.isFile || readyMarker.readText().trim() != expected) {
+            ensureLocked(ctx)
+        }
+        seedBasePrefix(ctx, wineRoot, prefix)
+        applyVirtualDesktopRegistry(ctx, prefix)
     }
 
     /** Extract `wine-fex-nls.tar.gz` from assets into <wineRoot>/share/wine.
@@ -2077,8 +2104,9 @@ $marker
         return true
     }
 
-    fun applyVirtualDesktopRegistry(ctx: Context) {
-        val winePrefix = File(ctx.filesDir, "wineprefix")
+    fun applyVirtualDesktopRegistry(ctx: Context) = applyVirtualDesktopRegistry(ctx, File(ctx.filesDir, "wineprefix"))
+
+    private fun applyVirtualDesktopRegistry(ctx: Context, winePrefix: File) {
         // seedFontSubstitutes needs system.reg to exist — wineboot writes
         // it on first launch, so the first WineSetup.ensure call no-ops it.
         // Call again here (post-first-boot from MainActivity) to land the

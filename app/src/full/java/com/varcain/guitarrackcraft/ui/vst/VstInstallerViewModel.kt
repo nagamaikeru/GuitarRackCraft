@@ -35,7 +35,7 @@ import java.util.UUID
  * front of the state machine differs.
  *
  *   INSTALL mode:
- *     IDLE → PREPARING (clone wineprefix from base)
+ *     IDLE → PREPARING (seed a fresh installer wineprefix)
  *          → RUNNING (wine spawns the .exe; user clicks through the wizard)
  *          → DRAINING → DISCOVERING → PICK → IDLE
  *
@@ -141,10 +141,10 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             installerStage("staging_ready")
-            val cloneOk = withContext(Dispatchers.IO) { prepareTemplate(ctx, templatePath) }
-            installerStage("clone_complete ok=$cloneOk")
-            if (!cloneOk) {
-                bailOut("Installer setup failed: couldn't clone wineprefix.")
+            val prefixOk = withContext(Dispatchers.IO) { prepareTemplate(ctx, templatePath) }
+            installerStage("fresh_prefix_complete ok=$prefixOk")
+            if (!prefixOk) {
+                bailOut("Installer setup failed: couldn't create a fresh wineprefix.", discardPrefix = false)
                 return@launch
             }
             runWineSession(ctx, stagedExePath, templatePath)
@@ -589,21 +589,17 @@ class VstInstallerViewModel(app: Application) : AndroidViewModel(app) {
         watchJob = null
     }
 
-    /** Clone the base wineprefix and apply the installer-friendly seeds:
+    /** Create a clean installer wineprefix and apply the installer-friendly seeds:
      *  Common Controls SxS manifests (modern InstallShield/NSIS wizards
      *  need them), Program Files dirs (default InstallDir templates), and
      *  disable winemenubuilder (the "Create shortcuts" step otherwise
      *  hangs trying to write to /data/.local). */
     private fun prepareTemplate(ctx: Context, templatePath: String): Boolean {
-        val basePrefix = File(ctx.filesDir, "wineprefix")
-        if (!basePrefix.exists()) {
-            Log.e(TAG, "prepareTemplate: base wineprefix missing at $basePrefix")
-            return false
-        }
         val dst = File(templatePath)
-        if (dst.exists()) dst.deleteTreeNoFollow()
         return runCatching {
-            VstHostSetup.copyPrefix(basePrefix, dst)
+            installerStage("fresh_prefix_start")
+            WineSetup.seedFreshInstallerPrefix(ctx, dst)
+            installerStage("fresh_prefix_ready")
             // MSI installs open the package in transacted-storage mode, which
             // creates a snapshot temp file under %TEMP% (= C:\windows\temp). Our
             // minimal base prefix never ran wineboot, so that dir is missing and
