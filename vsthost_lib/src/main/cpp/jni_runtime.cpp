@@ -326,21 +326,9 @@ Java_com_varcain_vsthost_NativeBridge_nativeWaitInstaller(
     JNIEnv* /*env*/, jobject /*thiz*/, jint pid) {
     std::lock_guard<std::mutex> lock(installer_mutex);
     if (!g_installer || g_installer->pid() != pid) return -1;
-    int status = 0;
-    pid_t r = ::waitpid(g_installer->pid(), &status, WNOHANG);
-    if (r == 0) return -2;
-    if (r < 0) {
-        if (errno == ECHILD) {
-            g_installer.reset();
-            return -1;
-        }
-        return -2;
-    }
-    int exitCode = WIFEXITED(status) ? WEXITSTATUS(status)
-                 : WIFSIGNALED(status) ? (128 + WTERMSIG(status))
-                 : -1;
-    LOGI("nativeWaitInstaller: pid=%d exited code=%d (status=0x%x)",
-         pid, exitCode, status);
+    const int exitCode = g_installer->pollExitCode();
+    if (exitCode == -2) return -2;
+    LOGI("nativeWaitInstaller: pid=%d exited code=%d", pid, exitCode);
     g_installer.reset();
     return static_cast<jint>(exitCode);
 }

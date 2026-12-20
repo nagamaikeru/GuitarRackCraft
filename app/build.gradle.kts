@@ -48,14 +48,14 @@ android {
     ndkVersion = toolchain.getProperty("ndk.version")
 
     defaultConfig {
-        applicationId = "com.varcain.guitarrackcraft"
+        applicationId = "com.varcain.guitarrackcraft.musicstereo"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = 35
         // Releases set these with -PgrcVersionCode / -PgrcVersionName (CI:
         // build-deploy.yml); a local device install can pass a higher code the
         // same way. The fallbacks are the development defaults.
         versionCode = providers.gradleProperty("grcVersionCode").map { it.toInt() }.getOrElse(100)  // 0.1
-        versionName = providers.gradleProperty("grcVersionName").getOrElse("0.1-main")
+        versionName = providers.gradleProperty("grcVersionName").getOrElse("0.1-music-stereo")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -160,6 +160,7 @@ android {
     }
 
     buildFeatures {
+        aidl = true
         compose = true
         buildConfig = true
         // Consume :vsthost_lib's prefab package (full flavor only — playstore
@@ -270,11 +271,18 @@ val verifyAssetPacks = tasks.register("verifyAssetPacks") {
 tasks.matching { it.name.startsWith("bundlePlaystore") }.configureEach { dependsOn(verifyAssetPacks) }
 
 dependencies {
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
     // X11 plugin UIs: native EGL + ANativeWindow (see app/src/main/cpp/x11/)
 
     // VST hosting (wine + FEX, ~1 GB) — only in the `full` flavor, never in
     // `playstore`.
     "fullImplementation"(project(":vsthost_lib"))
+    // Foreground, on-device camera head pose; independent of the audio engine.
+    "fullImplementation"("androidx.camera:camera-camera2:1.4.2")
+    "fullImplementation"("androidx.camera:camera-lifecycle:1.4.2")
+    "fullImplementation"("androidx.camera:camera-view:1.4.2")
+    "fullImplementation"("com.google.mlkit:face-detection:16.1.7")
 
     // Core Android
     implementation(libs.androidx.core.ktx)

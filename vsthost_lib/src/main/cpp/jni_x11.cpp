@@ -31,6 +31,7 @@ using guitarrackcraft::withDisplaySetSurfaceSize;
 using guitarrackcraft::withDisplaySetPluginSize;
 using guitarrackcraft::withDisplaySetFramebufferFrozen;
 using guitarrackcraft::withDisplayStartServer;
+using guitarrackcraft::withDisplayGetActualPort;
 using guitarrackcraft::withDisplayGetRenderedExtent;
 using guitarrackcraft::X11NativeDisplay;
 
@@ -98,6 +99,12 @@ Java_com_varcain_vsthost_NativeBridge_nativeStartX11Server(
     JNIEnv* /*env*/, jobject /*thiz*/,
     jint displayNumber, jint placeholderW, jint placeholderH) {
     withDisplayStartServer(displayNumber, placeholderW, placeholderH, /*wineHost=*/true);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_varcain_vsthost_NativeBridge_nativeGetX11ListeningPort(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint displayNumber) {
+    return static_cast<jint>(withDisplayGetActualPort(displayNumber));
 }
 
 JNIEXPORT void JNICALL

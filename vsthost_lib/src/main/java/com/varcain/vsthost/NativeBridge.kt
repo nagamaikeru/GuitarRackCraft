@@ -102,6 +102,9 @@ object NativeBridge {
      *  later hooks up EGL + on-screen rendering. */
     external fun nativeStartX11Server(displayNumber: Int, placeholderW: Int, placeholderH: Int)
 
+    /** Actual bound TCP port, or -1 until listen() has succeeded. */
+    external fun nativeGetX11ListeningPort(displayNumber: Int): Int
+
     external fun nativeAttachSurfaceToX11Display(
         displayNumber: Int,
         surface: android.view.Surface,
